@@ -1933,6 +1933,8 @@ mod tests {
             model_override_set_by: None,
             created_at: updated_at,
             updated_at,
+            invoked_skill_path: None,
+            invocation: None,
         }
     }
 
@@ -2264,6 +2266,7 @@ mod tests {
             task_id: TaskId::from("t1"),
             author: Actor::User,
             body: "follow up".into(),
+            invocation: None,
             created_at: 2_000,
         };
         // Stale response for another task must not touch t1's composer state.

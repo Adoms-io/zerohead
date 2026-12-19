@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
-    AdapterKind, CompanyId, EffortLevel, StandaloneChat, StandaloneChatId, StandaloneChatMessage,
-    StandaloneChatMessageId, StandaloneChatMessageStatus, StandaloneChatRole,
-    StandaloneChatSummary, enum_str, now_ms, parse_enum,
+    AdapterKind, CompanyId, EffortLevel, SlashInvocation, StandaloneChat, StandaloneChatId,
+    StandaloneChatMessage, StandaloneChatMessageId, StandaloneChatMessageKind,
+    StandaloneChatMessageStatus, StandaloneChatRole, StandaloneChatSummary, enum_str, now_ms,
+    parse_enum,
 };
 
 use crate::{Result, Store, StoreError};
@@ -18,12 +19,25 @@ const MAX_DERIVED_TITLE_CHARS: usize = 60;
 /// Maximum preview length in Unicode scalar values.
 const MAX_PREVIEW_CHARS: usize = 120;
 
-/// Internal standalone chat row including server-only `harness_session_id`.
+/// Internal standalone chat row including server-only session and compaction fields.
 #[derive(Debug, Clone)]
 pub struct StoredStandaloneChat {
     pub chat: StandaloneChat,
     pub harness_session_id: Option<String>,
     pub company_name: Option<String>,
+    pub compaction_summary: Option<String>,
+    pub compacted_up_to_message_id: Option<StandaloneChatMessageId>,
+    pub context_reset_before_message_id: Option<StandaloneChatMessageId>,
+}
+
+/// Cumulative usage and pricing counts for a standalone chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StandaloneChatCost {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_e7: i64,
+    pub priced_count: u64,
+    pub unpriced_count: u64,
 }
 
 /// Parameters for creating a new standalone chat.
@@ -59,12 +73,23 @@ pub struct StandaloneChatFinish {
 }
 
 /// Expected runtime config checked atomically inside [`Store::begin_standalone_chat_turn`]
-/// to prevent TOCTOU races with concurrent `standalone_chat.update` calls.
+/// to prevent TOCTOU races with concurrent `standalone_chat.update` or `/company` calls.
 #[derive(Debug, Clone, Copy)]
 pub struct ExpectedStandaloneChatConfig<'a> {
     pub adapter: AdapterKind,
     pub model: Option<&'a str>,
     pub effort: Option<EffortLevel>,
+    pub company_id: Option<&'a CompanyId>,
+}
+
+/// Expected snapshot state checked atomically when reserving a `/compact` turn so a concurrent
+/// `/new`, `/company` switch, settings change, or new message invalidates a stale compaction.
+#[derive(Debug, Clone, Copy)]
+pub struct ExpectedStandaloneChatCompaction<'a> {
+    pub config: ExpectedStandaloneChatConfig<'a>,
+    pub context_reset_before_message_id: Option<&'a StandaloneChatMessageId>,
+    pub compacted_up_to_message_id: Option<&'a StandaloneChatMessageId>,
+    pub latest_message_id: Option<&'a StandaloneChatMessageId>,
 }
 
 fn is_safe_chat_id(id: &str) -> bool {
@@ -181,6 +206,9 @@ fn read_stored_chat(row: &Row<'_>) -> rusqlite::Result<StoredStandaloneChat> {
     let updated_at: i64 = row.get(9)?;
     let last_message_at: i64 = row.get(10)?;
     let company_name: Option<String> = row.get(11)?;
+    let compaction_summary: Option<String> = row.get(12)?;
+    let compacted_up_to: Option<String> = row.get(13)?;
+    let context_reset_before: Option<String> = row.get(14)?;
 
     Ok(StoredStandaloneChat {
         chat: StandaloneChat {
@@ -197,6 +225,9 @@ fn read_stored_chat(row: &Row<'_>) -> rusqlite::Result<StoredStandaloneChat> {
         },
         harness_session_id,
         company_name,
+        compaction_summary,
+        compacted_up_to_message_id: compacted_up_to.map(StandaloneChatMessageId::from),
+        context_reset_before_message_id: context_reset_before.map(StandaloneChatMessageId::from),
     })
 }
 
@@ -232,6 +263,40 @@ fn read_summary(row: &Row<'_>) -> rusqlite::Result<StandaloneChatSummary> {
     })
 }
 
+fn parse_invocation(raw: Option<String>) -> rusqlite::Result<Option<SlashInvocation>> {
+    raw.map(|json| {
+        serde_json::from_str::<SlashInvocation>(&json).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                format!("invalid slash invocation json: {err}").into(),
+            )
+        })
+    })
+    .transpose()
+}
+
+fn serialize_invocation(invocation: Option<&SlashInvocation>) -> Result<Option<String>> {
+    invocation
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| StoreError::Invalid(format!("could not serialize slash invocation: {err}")))
+}
+
+fn derive_message_kind(
+    role: StandaloneChatRole,
+    invocation: &Option<SlashInvocation>,
+) -> Option<StandaloneChatMessageKind> {
+    if role == StandaloneChatRole::Assistant && invocation.is_some() {
+        Some(StandaloneChatMessageKind::CommandNotice)
+    } else {
+        None
+    }
+}
+
+const MESSAGE_COLUMNS: &str = "id, chat_id, role, content, status, error, adapter, model, effort,
+    input_tokens, output_tokens, cost_e7, created_at, finished_at, invocation_json";
+
 fn read_message(row: &Row<'_>) -> rusqlite::Result<StandaloneChatMessage> {
     let id: String = row.get(0)?;
     let chat_id: String = row.get(1)?;
@@ -247,11 +312,14 @@ fn read_message(row: &Row<'_>) -> rusqlite::Result<StandaloneChatMessage> {
     let cost_e7: Option<i64> = row.get(11)?;
     let created_at: i64 = row.get(12)?;
     let finished_at: Option<i64> = row.get(13)?;
+    let invocation = parse_invocation(row.get(14)?)?;
+    let role = parse_role(&role_raw)?;
+    let message_kind = derive_message_kind(role, &invocation);
 
     Ok(StandaloneChatMessage {
         id: StandaloneChatMessageId::from(id),
         chat_id: StandaloneChatId::from(chat_id),
-        role: parse_role(&role_raw)?,
+        role,
         content,
         status: parse_status(&status_raw)?,
         error,
@@ -261,6 +329,8 @@ fn read_message(row: &Row<'_>) -> rusqlite::Result<StandaloneChatMessage> {
         input_tokens: input_tokens.map(|v| v.max(0) as u64),
         output_tokens: output_tokens.map(|v| v.max(0) as u64),
         cost_e7,
+        message_kind,
+        invocation,
         created_at,
         finished_at,
     })
@@ -306,7 +376,8 @@ fn query_stored(conn: &Connection, id: &StandaloneChatId) -> Result<StoredStanda
     conn.query_row(
         "SELECT c.id, c.title, c.adapter, c.model, c.effort, c.company_id,
                 c.harness_session_id, c.archived_at, c.created_at, c.updated_at,
-                c.last_message_at, co.name
+                c.last_message_at, co.name,
+                c.compaction_summary, c.compacted_up_to_message_id, c.context_reset_before_message_id
            FROM standalone_chats c
            LEFT JOIN companies co ON co.id = c.company_id
           WHERE c.id = ?1",
@@ -370,29 +441,27 @@ fn query_messages(
                 before_id.as_str()
             )));
         };
-        let mut stmt = conn.prepare(
-            "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
-                    input_tokens, output_tokens, cost_e7, created_at, finished_at
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}
                FROM standalone_chat_messages
               WHERE chat_id = ?1
                 AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
               ORDER BY created_at DESC, id DESC
-              LIMIT ?4",
-        )?;
+              LIMIT ?4"
+        ))?;
         stmt.query_map(
             params![chat_id.as_str(), anchor_ts, anchor_id, fetch_limit],
             read_message,
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
-                    input_tokens, output_tokens, cost_e7, created_at, finished_at
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}
                FROM standalone_chat_messages
               WHERE chat_id = ?1
               ORDER BY created_at DESC, id DESC
-              LIMIT ?2",
-        )?;
+              LIMIT ?2"
+        ))?;
         stmt.query_map(params![chat_id.as_str(), fetch_limit], read_message)?
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
@@ -523,8 +592,11 @@ impl Store {
         query_messages(&conn, chat_id, limit, before_message_id)
     }
 
-    /// Returns up to `limit` completed/cancelled messages prior to `before_message_id` in
-    /// chronological order, used to assemble a bounded conversational transcript.
+    /// Returns up to `limit` completed/cancelled conversational messages prior to `before_message_id`
+    /// in chronological order, used to assemble a bounded conversational transcript.
+    ///
+    /// Skips `command_notice` rows (`role = 'assistant' AND invocation_json IS NOT NULL`) and any
+    /// message at or before the chat's `context_reset_before_message_id` or `compacted_up_to_message_id`.
     pub fn recent_standalone_chat_messages(
         &self,
         chat_id: &StandaloneChatId,
@@ -543,23 +615,129 @@ impl Store {
         let Some((anchor_ts, anchor_id)) = anchor else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(
-            "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
-                    input_tokens, output_tokens, cost_e7, created_at, finished_at
-               FROM standalone_chat_messages
-              WHERE chat_id = ?1
-                AND status IN ('complete', 'cancelled')
-                AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
-              ORDER BY created_at DESC, id DESC
-              LIMIT ?4",
-        )?;
-        let mut rows = stmt
-            .query_map(
+        let boundary = context_boundary(&conn, chat_id)?;
+        let mut rows = if let Some((after_ts, after_id)) = boundary {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS}
+                   FROM standalone_chat_messages
+                  WHERE chat_id = ?1
+                    AND status IN ('complete', 'cancelled')
+                    AND NOT (role = 'assistant' AND invocation_json IS NOT NULL)
+                    AND NOT (
+                        role = 'user'
+                        AND invocation_json IS NOT NULL
+                        AND json_extract(invocation_json, '$.execution_mode') = 'control_plane'
+                    )
+                    AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                    AND (created_at > ?4 OR (created_at = ?4 AND id > ?5))
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?6"
+            ))?;
+            stmt.query_map(
+                params![
+                    chat_id.as_str(),
+                    anchor_ts,
+                    anchor_id,
+                    after_ts,
+                    after_id,
+                    limit as i64
+                ],
+                read_message,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS}
+                   FROM standalone_chat_messages
+                  WHERE chat_id = ?1
+                    AND status IN ('complete', 'cancelled')
+                    AND NOT (role = 'assistant' AND invocation_json IS NOT NULL)
+                    AND NOT (
+                        role = 'user'
+                        AND invocation_json IS NOT NULL
+                        AND json_extract(invocation_json, '$.execution_mode') = 'control_plane'
+                    )
+                    AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?4"
+            ))?;
+            stmt.query_map(
                 params![chat_id.as_str(), anchor_ts, anchor_id, limit as i64],
                 read_message,
             )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
         rows.reverse();
+        Ok(rows)
+    }
+
+    /// Reads a consistent snapshot of the chat, the oldest `limit` completed/cancelled
+    /// conversational messages strictly after the chat's context reset / compaction boundary
+    /// (in chronological order), and the chat's latest message ID, for `/compact`.
+    pub fn standalone_chat_compaction_snapshot(
+        &self,
+        chat_id: &StandaloneChatId,
+        limit: u32,
+    ) -> Result<(
+        StoredStandaloneChat,
+        Vec<StandaloneChatMessage>,
+        Option<StandaloneChatMessageId>,
+    )> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let stored = query_stored(&tx, chat_id)?;
+        let latest_id = latest_message_id(&tx, chat_id)?;
+        let boundary = context_boundary(&tx, chat_id)?;
+        let rows = if let Some((after_ts, after_id)) = boundary {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS}
+                   FROM standalone_chat_messages
+                  WHERE chat_id = ?1
+                    AND status IN ('complete', 'cancelled')
+                    AND NOT (role = 'assistant' AND invocation_json IS NOT NULL)
+                    AND NOT (
+                        role = 'user'
+                        AND invocation_json IS NOT NULL
+                        AND json_extract(invocation_json, '$.execution_mode') = 'control_plane'
+                    )
+                    AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                  ORDER BY created_at ASC, id ASC
+                  LIMIT ?4"
+            ))?;
+            stmt.query_map(
+                params![chat_id.as_str(), after_ts, after_id, limit as i64],
+                read_message,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS}
+                   FROM standalone_chat_messages
+                  WHERE chat_id = ?1
+                    AND status IN ('complete', 'cancelled')
+                    AND NOT (role = 'assistant' AND invocation_json IS NOT NULL)
+                    AND NOT (
+                        role = 'user'
+                        AND invocation_json IS NOT NULL
+                        AND json_extract(invocation_json, '$.execution_mode') = 'control_plane'
+                    )
+                  ORDER BY created_at ASC, id ASC
+                  LIMIT ?2"
+            ))?;
+            stmt.query_map(params![chat_id.as_str(), limit as i64], read_message)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        Ok((stored, rows, latest_id))
+    }
+
+    /// Returns up to `limit` oldest completed/cancelled conversational messages strictly after
+    /// the chat's context reset / compaction boundary, in chronological order, for `/compact`.
+    pub fn standalone_chat_messages_to_compact(
+        &self,
+        chat_id: &StandaloneChatId,
+        limit: u32,
+    ) -> Result<Vec<StandaloneChatMessage>> {
+        let (_, rows, _) = self.standalone_chat_compaction_snapshot(chat_id, limit)?;
         Ok(rows)
     }
 
@@ -577,18 +755,97 @@ impl Store {
         StandaloneChatMessage,
         StoredStandaloneChat,
     )> {
+        self.begin_standalone_chat_turn_inner(chat_id, user_content, None, expected, None)
+    }
+
+    /// Like [`Self::begin_standalone_chat_turn`], optionally persisting `invocation` on the user message.
+    pub fn begin_standalone_chat_turn_with_invocation(
+        &self,
+        chat_id: &StandaloneChatId,
+        user_content: &str,
+        user_invocation: Option<&SlashInvocation>,
+        expected: Option<ExpectedStandaloneChatConfig<'_>>,
+    ) -> Result<(
+        StandaloneChatSummary,
+        StandaloneChatMessage,
+        StandaloneChatMessage,
+        StoredStandaloneChat,
+    )> {
+        self.begin_standalone_chat_turn_inner(
+            chat_id,
+            user_content,
+            user_invocation,
+            expected,
+            None,
+        )
+    }
+
+    /// Atomically begins a `/compact` turn after verifying the compaction snapshot did not go
+    /// stale (concurrent `/new`, `/company` change, settings edit, or new message).
+    pub fn begin_standalone_chat_compaction_turn(
+        &self,
+        chat_id: &StandaloneChatId,
+        user_content: &str,
+        user_invocation: &SlashInvocation,
+        expected: ExpectedStandaloneChatCompaction<'_>,
+    ) -> Result<(
+        StandaloneChatSummary,
+        StandaloneChatMessage,
+        StandaloneChatMessage,
+        StoredStandaloneChat,
+    )> {
+        self.begin_standalone_chat_turn_inner(
+            chat_id,
+            user_content,
+            Some(user_invocation),
+            None,
+            Some(expected),
+        )
+    }
+
+    fn begin_standalone_chat_turn_inner(
+        &self,
+        chat_id: &StandaloneChatId,
+        user_content: &str,
+        user_invocation: Option<&SlashInvocation>,
+        expected: Option<ExpectedStandaloneChatConfig<'_>>,
+        expected_compaction: Option<ExpectedStandaloneChatCompaction<'_>>,
+    ) -> Result<(
+        StandaloneChatSummary,
+        StandaloneChatMessage,
+        StandaloneChatMessage,
+        StoredStandaloneChat,
+    )> {
         self.writable()?;
+        let invocation_json = serialize_invocation(user_invocation)?;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = query_stored(&tx, chat_id)?;
         if let Some(exp) = expected
             && (stored.chat.adapter != exp.adapter
                 || stored.chat.model.as_deref() != exp.model
-                || stored.chat.effort != exp.effort)
+                || stored.chat.effort != exp.effort
+                || stored.chat.company_id.as_ref() != exp.company_id)
         {
             return Err(StoreError::Conflict(
                 "Chat settings changed while starting your message. Send again.".to_owned(),
             ));
+        }
+        if let Some(exp) = expected_compaction {
+            let current_latest = latest_message_id(&tx, chat_id)?;
+            if stored.chat.adapter != exp.config.adapter
+                || stored.chat.model.as_deref() != exp.config.model
+                || stored.chat.effort != exp.config.effort
+                || stored.chat.company_id.as_ref() != exp.config.company_id
+                || stored.context_reset_before_message_id.as_ref()
+                    != exp.context_reset_before_message_id
+                || stored.compacted_up_to_message_id.as_ref() != exp.compacted_up_to_message_id
+                || current_latest.as_ref() != exp.latest_message_id
+            {
+                return Err(StoreError::Conflict(
+                    "Chat changed while preparing compaction; try /compact again.".to_owned(),
+                ));
+            }
         }
         if stored.chat.archived_at.is_some() {
             return Err(StoreError::Conflict(
@@ -606,8 +863,13 @@ impl Store {
             params![chat_id.as_str()],
             |r| r.get(0),
         )?;
+        let latest_ts: Option<i64> = tx.query_row(
+            "SELECT MAX(created_at) FROM standalone_chat_messages WHERE chat_id = ?1",
+            params![chat_id.as_str()],
+            |r| r.get(0),
+        )?;
 
-        let user_ts = now_ms();
+        let user_ts = now_ms().max(latest_ts.map_or(0, |ts| ts.saturating_add(1)));
         let assistant_ts = user_ts + 1;
 
         if prior_count == 0 && stored.chat.title == DEFAULT_STANDALONE_CHAT_TITLE {
@@ -622,9 +884,15 @@ impl Store {
         tx.execute(
             "INSERT INTO standalone_chat_messages (
                  id, chat_id, role, content, status, error, adapter, model, effort,
-                 input_tokens, output_tokens, cost_e7, created_at, finished_at
-             ) VALUES (?1, ?2, 'user', ?3, 'complete', NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?4, ?4)",
-            params![user_id.as_str(), chat_id.as_str(), user_content, user_ts],
+                 input_tokens, output_tokens, cost_e7, created_at, finished_at, invocation_json
+             ) VALUES (?1, ?2, 'user', ?3, 'complete', NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?4, ?4, ?5)",
+            params![
+                user_id.as_str(),
+                chat_id.as_str(),
+                user_content,
+                user_ts,
+                invocation_json,
+            ],
         )?;
 
         let assistant_id = StandaloneChatMessageId::new();
@@ -633,8 +901,8 @@ impl Store {
         let insert_res = tx.execute(
             "INSERT INTO standalone_chat_messages (
                  id, chat_id, role, content, status, error, adapter, model, effort,
-                 input_tokens, output_tokens, cost_e7, created_at, finished_at
-             ) VALUES (?1, ?2, 'assistant', '', 'running', NULL, ?3, ?4, ?5, NULL, NULL, NULL, ?6, NULL)",
+                 input_tokens, output_tokens, cost_e7, created_at, finished_at, invocation_json
+             ) VALUES (?1, ?2, 'assistant', '', 'running', NULL, ?3, ?4, ?5, NULL, NULL, NULL, ?6, NULL, NULL)",
             params![
                 assistant_id.as_str(),
                 chat_id.as_str(),
@@ -675,6 +943,8 @@ impl Store {
             input_tokens: None,
             output_tokens: None,
             cost_e7: None,
+            message_kind: None,
+            invocation: user_invocation.cloned(),
             created_at: user_ts,
             finished_at: Some(user_ts),
         };
@@ -691,6 +961,8 @@ impl Store {
             input_tokens: None,
             output_tokens: None,
             cost_e7: None,
+            message_kind: None,
+            invocation: None,
             created_at: assistant_ts,
             finished_at: None,
         };
@@ -698,6 +970,207 @@ impl Store {
         let summary = query_summary(&tx, chat_id)?;
         tx.commit()?;
         Ok((summary, user_message, assistant_message, updated_stored))
+    }
+
+    /// Appends a completed `command_notice` row (`role = 'assistant'`, `status = 'complete'`,
+    /// `adapter = NULL`, `invocation_json` populated). Never collides with the partial unique
+    /// running-assistant index and is excluded from prompt transcript history.
+    pub fn append_standalone_chat_notice(
+        &self,
+        chat_id: &StandaloneChatId,
+        content: &str,
+        invocation: &SlashInvocation,
+    ) -> Result<(StandaloneChatSummary, StandaloneChatMessage)> {
+        self.writable()?;
+        let invocation_json = serialize_invocation(Some(invocation))?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = query_stored(&tx, chat_id)?;
+        let latest_ts: Option<i64> = tx.query_row(
+            "SELECT MAX(created_at) FROM standalone_chat_messages WHERE chat_id = ?1",
+            params![chat_id.as_str()],
+            |r| r.get(0),
+        )?;
+        let now = now_ms().max(latest_ts.map_or(0, |ts| ts.saturating_add(1)));
+        let id = StandaloneChatMessageId::new();
+        tx.execute(
+            "INSERT INTO standalone_chat_messages (
+                 id, chat_id, role, content, status, error, adapter, model, effort,
+                 input_tokens, output_tokens, cost_e7, created_at, finished_at, invocation_json
+             ) VALUES (?1, ?2, 'assistant', ?3, 'complete', NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?4, ?4, ?5)",
+            params![id.as_str(), chat_id.as_str(), content, now, invocation_json],
+        )?;
+        tx.execute(
+            "UPDATE standalone_chats
+                SET last_message_at = MAX(last_message_at, ?1),
+                    updated_at = MAX(updated_at, ?1)
+              WHERE id = ?2",
+            params![now, chat_id.as_str()],
+        )?;
+        let message = StandaloneChatMessage {
+            id,
+            chat_id: chat_id.clone(),
+            role: StandaloneChatRole::Assistant,
+            content: content.to_owned(),
+            status: StandaloneChatMessageStatus::Complete,
+            error: None,
+            adapter: None,
+            model: None,
+            effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+            message_kind: Some(StandaloneChatMessageKind::CommandNotice),
+            invocation: Some(invocation.clone()),
+            created_at: now,
+            finished_at: Some(now),
+        };
+        let summary = query_summary(&tx, chat_id)?;
+        tx.commit()?;
+        Ok((summary, message))
+    }
+
+    /// Resets the chat's active context boundary (`/new`): clears `harness_session_id` and any
+    /// prior compaction summary, and records the latest message ID as `context_reset_before_message_id`.
+    pub fn reset_standalone_chat_context(
+        &self,
+        chat_id: &StandaloneChatId,
+    ) -> Result<StandaloneChatSummary> {
+        self.writable()?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = query_stored(&tx, chat_id)?;
+        if has_running_turn(&tx, chat_id)? {
+            return Err(StoreError::Conflict(
+                "Stop the reply before starting a new context.".to_owned(),
+            ));
+        }
+        let latest_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM standalone_chat_messages
+                  WHERE chat_id = ?1
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT 1",
+                params![chat_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "UPDATE standalone_chats
+                SET harness_session_id = NULL,
+                    compaction_summary = NULL,
+                    compacted_up_to_message_id = NULL,
+                    context_reset_before_message_id = ?1,
+                    updated_at = ?2
+              WHERE id = ?3",
+            params![latest_id, now_ms(), chat_id.as_str()],
+        )?;
+        let summary = query_summary(&tx, chat_id)?;
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    /// Atomically persists a `/compact` summary checkpoint, clears `harness_session_id`, and
+    /// finishes the running assistant row as a completed `command_notice`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_standalone_chat_compaction(
+        &self,
+        chat_id: &StandaloneChatId,
+        message_id: &StandaloneChatMessageId,
+        compaction_summary: &str,
+        compacted_up_to_message_id: &StandaloneChatMessageId,
+        notice_content: &str,
+        invocation: &SlashInvocation,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cost_e7: Option<i64>,
+    ) -> Result<(StandaloneChatSummary, StandaloneChatMessage)> {
+        self.writable()?;
+        let invocation_json = serialize_invocation(Some(invocation))?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_ms();
+        let updated = tx.execute(
+            "UPDATE standalone_chat_messages
+                SET content = ?1,
+                    status = 'complete',
+                    error = NULL,
+                    input_tokens = ?2,
+                    output_tokens = ?3,
+                    cost_e7 = ?4,
+                    finished_at = ?5,
+                    invocation_json = ?6
+              WHERE id = ?7 AND chat_id = ?8 AND status = 'running'",
+            params![
+                notice_content,
+                input_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                output_tokens.map(|v| v.min(i64::MAX as u64) as i64),
+                cost_e7,
+                now,
+                invocation_json,
+                message_id.as_str(),
+                chat_id.as_str(),
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound(format!(
+                "standalone chat message {}",
+                message_id.as_str()
+            )));
+        }
+        tx.execute(
+            "UPDATE standalone_chats
+                SET compaction_summary = ?1,
+                    compacted_up_to_message_id = ?2,
+                    harness_session_id = NULL,
+                    last_message_at = MAX(last_message_at, ?3),
+                    updated_at = MAX(updated_at, ?3)
+              WHERE id = ?4",
+            params![
+                compaction_summary,
+                compacted_up_to_message_id.as_str(),
+                now,
+                chat_id.as_str(),
+            ],
+        )?;
+        let message = tx.query_row(
+            &format!("SELECT {MESSAGE_COLUMNS} FROM standalone_chat_messages WHERE id = ?1"),
+            params![message_id.as_str()],
+            read_message,
+        )?;
+        let summary = query_summary(&tx, chat_id)?;
+        tx.commit()?;
+        Ok((summary, message))
+    }
+
+    /// Returns cumulative input tokens, output tokens, cost (`cost_e7`), and priced/unpriced turn
+    /// counts across all messages in a standalone chat.
+    pub fn standalone_chat_cost(&self, chat_id: &StandaloneChatId) -> Result<StandaloneChatCost> {
+        let conn = self.conn();
+        let _ = query_stored(&conn, chat_id)?;
+        let (inp, out, cost, priced, unpriced): (i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cost_e7), 0),
+                    COALESCE(SUM(CASE WHEN cost_e7 IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN cost_e7 IS NULL AND (
+                            input_tokens IS NOT NULL
+                            OR output_tokens IS NOT NULL
+                            OR (role = 'assistant' AND status != 'running' AND adapter IS NOT NULL)
+                        ) THEN 1 ELSE 0 END), 0)
+               FROM standalone_chat_messages
+              WHERE chat_id = ?1",
+            params![chat_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        Ok(StandaloneChatCost {
+            input_tokens: inp.max(0) as u64,
+            output_tokens: out.max(0) as u64,
+            cost_e7: cost,
+            priced_count: priced.max(0) as u64,
+            unpriced_count: unpriced.max(0) as u64,
+        })
     }
 
     pub fn set_standalone_chat_session(
@@ -761,10 +1234,7 @@ impl Store {
             params![now, chat_id.as_str()],
         )?;
         let message = tx.query_row(
-            "SELECT id, chat_id, role, content, status, error, adapter, model, effort,
-                    input_tokens, output_tokens, cost_e7, created_at, finished_at
-               FROM standalone_chat_messages
-              WHERE id = ?1",
+            &format!("SELECT {MESSAGE_COLUMNS} FROM standalone_chat_messages WHERE id = ?1"),
             params![message_id.as_str()],
             read_message,
         )?;
@@ -882,6 +1352,58 @@ impl Store {
         )?;
         Ok(count)
     }
+}
+
+fn latest_message_id(
+    conn: &Connection,
+    chat_id: &StandaloneChatId,
+) -> Result<Option<StandaloneChatMessageId>> {
+    let latest: Option<String> = conn
+        .query_row(
+            "SELECT id FROM standalone_chat_messages
+              WHERE chat_id = ?1
+              ORDER BY created_at DESC, id DESC
+              LIMIT 1",
+            params![chat_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(latest.map(StandaloneChatMessageId::from))
+}
+
+fn context_boundary(
+    conn: &Connection,
+    chat_id: &StandaloneChatId,
+) -> Result<Option<(i64, String)>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT context_reset_before_message_id, compacted_up_to_message_id
+               FROM standalone_chats
+              WHERE id = ?1",
+            params![chat_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((reset_id, compact_id)) = row else {
+        return Ok(None);
+    };
+    let mut best: Option<(i64, String)> = None;
+    for candidate_id in [reset_id, compact_id].into_iter().flatten() {
+        let pos: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT created_at, id FROM standalone_chat_messages
+                  WHERE id = ?1 AND chat_id = ?2",
+                params![candidate_id, chat_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some(pos) = pos
+            && best.as_ref().is_none_or(|cur| pos > *cur)
+        {
+            best = Some(pos);
+        }
+    }
+    Ok(best)
 }
 
 fn is_unique_constraint(err: &rusqlite::Error) -> bool {
@@ -1151,8 +1673,215 @@ mod tests {
                 adapter: AdapterKind::ClaudeCode,
                 model: Some("opus"),
                 effort: None,
+                company_id: None,
             }),
         );
         assert!(matches!(mismatch, Err(StoreError::Conflict(_))));
+
+        // Company change between resolution snapshot and turn reservation must fail with Conflict.
+        let co = store.create_company("Acme").unwrap();
+        store
+            .update_standalone_chat(
+                &chat.id,
+                StandaloneChatPatch {
+                    company_id: Some(Some(co.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let company_mismatch = store.begin_standalone_chat_turn(
+            &chat.id,
+            "Hi",
+            Some(ExpectedStandaloneChatConfig {
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("sonnet"),
+                effort: None,
+                company_id: None,
+            }),
+        );
+        assert!(matches!(company_mismatch, Err(StoreError::Conflict(_))));
+    }
+
+    #[test]
+    fn compaction_snapshot_rejects_concurrent_new_and_company_changes() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let co = store.create_company("Acme").unwrap();
+        let chat = store
+            .create_standalone_chat(NewStandaloneChat {
+                title: "Compact race".into(),
+                adapter: AdapterKind::ClaudeCode,
+                model: Some("sonnet".into()),
+                effort: None,
+                company_id: None,
+            })
+            .unwrap();
+        let (_, _, a1, _) = store
+            .begin_standalone_chat_turn(&chat.id, "Turn 1", None)
+            .unwrap();
+        store
+            .finish_standalone_chat_turn(
+                &chat.id,
+                &a1.id,
+                StandaloneChatFinish {
+                    content: "Reply 1".into(),
+                    status: StandaloneChatMessageStatus::Complete,
+                    error: None,
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    cost_e7: None,
+                },
+            )
+            .unwrap();
+
+        let compact_inv = zerohead_core::SlashInvocation {
+            kind: zerohead_core::SlashKind::SessionCommand,
+            execution_mode: zerohead_core::SlashExecutionMode::ControlPlane,
+            command: "/compact".into(),
+            label: "compact".into(),
+            surface: Some(zerohead_core::SlashSurface::Chat),
+            args: None,
+            skill_path: None,
+            skill_scope: None,
+            scope_agent_id: None,
+            harness: None,
+        };
+
+        // Snapshot taken before `/new` must fail with Conflict after `/new`.
+        let (snap_chat, snap_msgs, snap_latest) = store
+            .standalone_chat_compaction_snapshot(&chat.id, 200)
+            .unwrap();
+        assert_eq!(snap_msgs.len(), 2);
+        store.reset_standalone_chat_context(&chat.id).unwrap();
+        let err = store.begin_standalone_chat_compaction_turn(
+            &chat.id,
+            "/compact",
+            &compact_inv,
+            ExpectedStandaloneChatCompaction {
+                config: ExpectedStandaloneChatConfig {
+                    adapter: snap_chat.chat.adapter,
+                    model: snap_chat.chat.model.as_deref(),
+                    effort: snap_chat.chat.effort,
+                    company_id: snap_chat.chat.company_id.as_ref(),
+                },
+                context_reset_before_message_id: snap_chat.context_reset_before_message_id.as_ref(),
+                compacted_up_to_message_id: snap_chat.compacted_up_to_message_id.as_ref(),
+                latest_message_id: snap_latest.as_ref(),
+            },
+        );
+        assert!(matches!(err, Err(StoreError::Conflict(_))));
+
+        // Snapshot taken before `/company` switch must fail with Conflict after `/company`.
+        let (snap2, _, latest2) = store
+            .standalone_chat_compaction_snapshot(&chat.id, 200)
+            .unwrap();
+        store
+            .update_standalone_chat(
+                &chat.id,
+                StandaloneChatPatch {
+                    company_id: Some(Some(co.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err2 = store.begin_standalone_chat_compaction_turn(
+            &chat.id,
+            "/compact",
+            &compact_inv,
+            ExpectedStandaloneChatCompaction {
+                config: ExpectedStandaloneChatConfig {
+                    adapter: snap2.chat.adapter,
+                    model: snap2.chat.model.as_deref(),
+                    effort: snap2.chat.effort,
+                    company_id: snap2.chat.company_id.as_ref(),
+                },
+                context_reset_before_message_id: snap2.context_reset_before_message_id.as_ref(),
+                compacted_up_to_message_id: snap2.compacted_up_to_message_id.as_ref(),
+                latest_message_id: latest2.as_ref(),
+            },
+        );
+        assert!(matches!(err2, Err(StoreError::Conflict(_))));
+
+        // Unpriced assistant turn is counted in unpriced_count (not treated as $0.0000).
+        let cost = store.standalone_chat_cost(&chat.id).unwrap();
+        assert_eq!(cost.priced_count, 0);
+        assert_eq!(cost.unpriced_count, 1);
+
+        // Completed model-backed compaction with no token/cost telemetry preserves adapter and
+        // increments unpriced_count.
+        let (snap3, _, latest3) = store
+            .standalone_chat_compaction_snapshot(&chat.id, 200)
+            .unwrap();
+        let (_, _, comp_asst, _) = store
+            .begin_standalone_chat_compaction_turn(
+                &chat.id,
+                "/compact",
+                &compact_inv,
+                ExpectedStandaloneChatCompaction {
+                    config: ExpectedStandaloneChatConfig {
+                        adapter: snap3.chat.adapter,
+                        model: snap3.chat.model.as_deref(),
+                        effort: snap3.chat.effort,
+                        company_id: snap3.chat.company_id.as_ref(),
+                    },
+                    context_reset_before_message_id: snap3.context_reset_before_message_id.as_ref(),
+                    compacted_up_to_message_id: snap3.compacted_up_to_message_id.as_ref(),
+                    latest_message_id: latest3.as_ref(),
+                },
+            )
+            .unwrap();
+        let (_, done_comp) = store
+            .finish_standalone_chat_compaction(
+                &chat.id,
+                &comp_asst.id,
+                "Summary",
+                &a1.id,
+                "Compacted 1 earlier message into a summary checkpoint.",
+                &compact_inv,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(done_comp.adapter, Some(AdapterKind::ClaudeCode));
+        assert_eq!(
+            done_comp.message_kind,
+            Some(StandaloneChatMessageKind::CommandNotice)
+        );
+        let cost_after = store.standalone_chat_cost(&chat.id).unwrap();
+        assert_eq!(cost_after.priced_count, 0);
+        assert_eq!(cost_after.unpriced_count, 2);
+
+        // Adapter change between compaction planning and reservation must fail with Conflict.
+        let (snap4, _, latest4) = store
+            .standalone_chat_compaction_snapshot(&chat.id, 200)
+            .unwrap();
+        store
+            .update_standalone_chat(
+                &chat.id,
+                StandaloneChatPatch {
+                    adapter: Some(AdapterKind::Opencode),
+                    model: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err4 = store.begin_standalone_chat_compaction_turn(
+            &chat.id,
+            "/compact",
+            &compact_inv,
+            ExpectedStandaloneChatCompaction {
+                config: ExpectedStandaloneChatConfig {
+                    adapter: snap4.chat.adapter,
+                    model: snap4.chat.model.as_deref(),
+                    effort: snap4.chat.effort,
+                    company_id: snap4.chat.company_id.as_ref(),
+                },
+                context_reset_before_message_id: snap4.context_reset_before_message_id.as_ref(),
+                compacted_up_to_message_id: snap4.compacted_up_to_message_id.as_ref(),
+                latest_message_id: latest4.as_ref(),
+            },
+        );
+        assert!(matches!(err4, Err(StoreError::Conflict(_))));
     }
 }

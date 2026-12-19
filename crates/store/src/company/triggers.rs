@@ -462,6 +462,8 @@ impl CompanyDb {
                         model_override: None,
                         effort_override: None,
                         model_override_set_by: None,
+                        invoked_skill_path: None,
+                        invocation: None,
                     },
                     None,
                     now,
@@ -708,6 +710,7 @@ fn insert_note(
         task_id: task_id.clone(),
         author: Actor::System,
         body: body.to_owned(),
+        invocation: None,
         created_at: now,
     };
     tx.execute(

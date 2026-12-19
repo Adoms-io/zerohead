@@ -478,6 +478,7 @@ pub enum KeyAction {
     SwitchComputer(Option<zerohead_core::RemoteId>),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum ActionResult {
     CreateCompany(Result<Company, String>),
@@ -8072,6 +8073,8 @@ mod tests {
             model_override_set_by: None,
             created_at: 1,
             updated_at: 1,
+            invoked_skill_path: None,
+            invocation: None,
         }];
         let mut faulted = base.clone();
         faulted.company_data.budgets.fault = Some(SpendFault {

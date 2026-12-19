@@ -78,7 +78,20 @@ Slash commands (API level 55, 206 RPCs, no migrations, memory index 6) use
 `crates/runner/src/commands.rs` for bounded Markdown discovery and passive Claude init
 metadata. `harness.commands` reads the install cache. Only local clients can refresh it.
 `crates/server/src/slash.rs` resolves `slash.catalog` and `slash.execute` against live skill
-scope and surface restrictions. Dispatch results start no runs. Surface wiring and UI are pending.
+scope and surface restrictions.
+
+Slash runtime dispatch (API level 56, `SLASH_DISPATCH_API_LEVEL = 56`, 206 RPCs, company migration
+`0036_skill_invocations.sql`, 0 instance migrations, memory index 6) executes control-plane
+commands, `/compact`, `skill_expansion`, and safe `native_passthrough` across Standalone Chat
+(`command_notice` derived from `role == Assistant && invocation.is_some()`, stored as
+`role = 'assistant'`, `status = 'complete'` with `invocation_json` — synchronous control notices
+persist `adapter = NULL` while model-backed `/compact` notices retain `adapter`/`model`/`effort`
+so unpriced compactions count in `/cost`), Assistants, Tasks (`## Invoked skill` injected in
+`Engine::memory_brief` / `prompt.rs` with `SKILLS_NOTICE`, 16 KiB cap, and `skill_uses` /
+`personal_skill_uses` logging; `confirm_agent_update: true` gate for default config updates;
+remote `/mode` rejected), and Chat Bridge (`/skills` and active-company `/<skill-slug>`
+quick-task dispatch after built-in commands, blocking personal skills and native CLI passthrough).
+Web and TUI UI wiring is pending.
 
 ## Repo layout
 

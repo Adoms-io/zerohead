@@ -886,6 +886,8 @@ fn run_handoff(
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         };
         let task = state
             .engine

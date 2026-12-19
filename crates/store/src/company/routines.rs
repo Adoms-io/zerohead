@@ -655,6 +655,8 @@ fn create_task(
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         },
         None,
         fire.now,

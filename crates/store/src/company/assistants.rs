@@ -3,12 +3,14 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use zerohead_core::{
-    Actor, AgentId, ChatThreadSummary, CommentId, Task, TaskComment, TaskId, TaskKind,
-    TaskPriority, TaskStatus, WakeReason, enum_str, now_ms,
+    Actor, AgentId, ChatThreadSummary, CommentId, SlashInvocation, Task, TaskComment, TaskId,
+    TaskKind, TaskPriority, TaskStatus, WakeReason, enum_str, now_ms,
 };
 
 use super::CompanyDb;
-use super::tasks::{NewTask, get_task, insert_activity, insert_task_bundle, insert_wakeup};
+use super::tasks::{
+    NewTask, get_task, insert_activity, insert_task_bundle, insert_wakeup, serialize_invocation,
+};
 use crate::db::{get_enum, get_id};
 use crate::{Result, StoreError};
 
@@ -221,6 +223,44 @@ impl CompanyDb {
         Ok(out)
     }
 
+    /// Creates a new empty chat thread for an active/paused independent agent with no opening
+    /// message and no wakeup (used by `/new`).
+    pub fn create_empty_chat_thread(&self, agent_id: &AgentId) -> Result<Task> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_active_independent_agent(&tx, agent_id)?;
+        let task_id = TaskId::new();
+        tx.execute(
+            "INSERT INTO tasks (id, number, title, description, status, kind, priority,
+                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
+                 last_message_at)
+             VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), 'New chat', '', ?2, ?3, ?4,
+                 NULL, ?5, NULL, ?6, ?7, ?7, ?7)",
+            params![
+                task_id.as_str(),
+                enum_str(&TaskStatus::InProgress),
+                enum_str(&TaskKind::Chat),
+                enum_str(&TaskPriority::Medium),
+                agent_id.as_str(),
+                Actor::User.to_string(),
+                now,
+            ],
+        )?;
+        insert_activity(
+            &tx,
+            &Actor::User,
+            "task.created",
+            "task",
+            task_id.as_str(),
+            json!({"title": "New chat", "assignee_agent_id": agent_id, "kind": "chat"}),
+            now,
+        )?;
+        let thread = get_task(&tx, &task_id)?;
+        tx.commit()?;
+        Ok(thread)
+    }
+
     /// Creates a new chat thread for an active/paused independent agent, saves the owner's opening
     /// message, records activity, and queues one `Comment` wakeup atomically.
     pub fn create_chat_thread(
@@ -229,6 +269,18 @@ impl CompanyDb {
         message: &str,
         title: Option<&str>,
     ) -> Result<(Task, TaskComment)> {
+        self.create_chat_thread_with_invocation(agent_id, message, title, None)
+    }
+
+    /// Like [`Self::create_chat_thread`], optionally storing `invocation` on the opening comment.
+    pub fn create_chat_thread_with_invocation(
+        &self,
+        agent_id: &AgentId,
+        message: &str,
+        title: Option<&str>,
+        invocation: Option<&SlashInvocation>,
+    ) -> Result<(Task, TaskComment)> {
+        let invocation_json = serialize_invocation(invocation)?;
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -270,17 +322,19 @@ impl CompanyDb {
             task_id: task_id.clone(),
             author: Actor::User,
             body: message.to_owned(),
+            invocation: invocation.cloned(),
             created_at: now,
         };
         tx.execute(
-            "INSERT INTO task_comments (id, task_id, author, body, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO task_comments (id, task_id, author, body, created_at, invocation_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 comment.id.as_str(),
                 task_id.as_str(),
                 Actor::User.to_string(),
                 comment.body,
                 now,
+                invocation_json,
             ],
         )?;
         insert_activity(
@@ -301,6 +355,17 @@ impl CompanyDb {
     /// Appends an owner message to an open chat thread, updates `last_message_at`, closes open
     /// Inbox questions on the thread, and queues one `Comment` wakeup (coalescing rapid messages).
     pub fn send_chat_message(&self, thread_id: &TaskId, body: &str) -> Result<(Task, TaskComment)> {
+        self.send_chat_message_with_invocation(thread_id, body, None)
+    }
+
+    /// Like [`Self::send_chat_message`], optionally storing `invocation` on the comment.
+    pub fn send_chat_message_with_invocation(
+        &self,
+        thread_id: &TaskId,
+        body: &str,
+        invocation: Option<&SlashInvocation>,
+    ) -> Result<(Task, TaskComment)> {
+        let invocation_json = serialize_invocation(invocation)?;
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -326,17 +391,19 @@ impl CompanyDb {
             task_id: thread_id.clone(),
             author: Actor::User,
             body: body.to_owned(),
+            invocation: invocation.cloned(),
             created_at: now,
         };
         tx.execute(
-            "INSERT INTO task_comments (id, task_id, author, body, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO task_comments (id, task_id, author, body, created_at, invocation_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 comment.id.as_str(),
                 thread_id.as_str(),
                 Actor::User.to_string(),
                 comment.body,
                 now,
+                invocation_json,
             ],
         )?;
         tx.execute(

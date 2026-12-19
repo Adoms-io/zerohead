@@ -874,6 +874,8 @@ fn apply_import_in_staging(
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         })?;
         counts.tasks += 1;
     }
@@ -3040,6 +3042,8 @@ mod tests {
             effort_override: None,
             model_override_set_by: None,
             inherit_default_project: true,
+            invoked_skill_path: None,
+            invocation: None,
         })
         .unwrap();
 
@@ -3316,6 +3320,8 @@ mod tests {
                 effort_override: None,
                 model_override_set_by: None,
                 inherit_default_project: true,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
 

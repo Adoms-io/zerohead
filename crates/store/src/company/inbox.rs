@@ -1590,6 +1590,7 @@ pub(super) fn handle_report_task_comment(
         task_id: source_id.clone(),
         author: actor.clone(),
         body: body.to_owned(),
+        invocation: None,
         created_at: now,
     };
     tx.execute(
@@ -2125,6 +2126,7 @@ impl CompanyDb {
                 task_id: task_id.clone(),
                 author: Actor::User,
                 body: comment_text,
+                invocation: None,
                 created_at: now,
             };
             tx.execute(
@@ -2359,6 +2361,8 @@ impl CompanyDb {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             },
             None,
             now,
@@ -2674,6 +2678,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
 
@@ -3108,6 +3114,8 @@ mod tests {
                 model_override_set_by: None,
                 created_at: 100,
                 updated_at: 108,
+                invoked_skill_path: None,
+                invocation: None,
             };
             let agent_actor = Actor::Agent(agent.id.clone());
 
@@ -3226,6 +3234,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let _child = db
@@ -3246,6 +3256,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(&parent.id, &agent_actor, "Waiting on child task?")
@@ -3288,6 +3300,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(
@@ -3357,6 +3371,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -3413,6 +3429,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(
@@ -3482,6 +3500,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(&parent_later.id, &agent_actor, "Ready to split this up?")
@@ -3520,6 +3540,8 @@ mod tests {
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         })
         .unwrap();
         assert!(
@@ -3601,6 +3623,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let wakeup = db
@@ -3686,6 +3710,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let dep = db
@@ -3706,6 +3732,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(&dep.id, &emp_actor, "Waiting on upstream task.")
@@ -3748,6 +3776,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let outcome = db

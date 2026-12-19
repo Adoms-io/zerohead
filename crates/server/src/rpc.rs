@@ -15,9 +15,9 @@ use zerohead_core::{
     InboxAnswerParams, InboxAnswerResult, InboxListParams, InboxListResult, InboxMarkAllReadParams,
     InboxMarkAllReadResult, InboxMarkReadParams, InboxMarkReadResult, MemoryProposalResolution,
     RoutineParams, RoutineResult, RoutineRunNowResult, RoutinesCreateParams, RoutinesListParams,
-    RoutinesListResult, RoutinesUpdateParams, RpcError, TaskKind, TaskPriority, TaskStatus, TeamId,
-    TeamParams, TeamResult, TeamsCreateParams, TeamsListParams, TeamsListResult, TeamsUpdateParams,
-    now_ms,
+    RoutinesListResult, RoutinesUpdateParams, RpcError, SlashExecuteParams, SlashInvocation,
+    SlashOutcome, SlashSurface, TaskId, TaskKind, TaskPriority, TaskStatus, TeamId, TeamParams,
+    TeamResult, TeamsCreateParams, TeamsListParams, TeamsListResult, TeamsUpdateParams, now_ms,
 };
 use zerohead_engine::memory::{
     MemoryScope, author_for_user, to_core_change, to_core_page, to_core_page_info,
@@ -173,9 +173,9 @@ pub(crate) fn dispatch(
         "agents.delete" => call(raw, |p| agents_delete(state, p)),
         "tasks.list" => call(raw, |p| tasks_list(state, p)),
         "tasks.get" => call(raw, |p| tasks_get(state, p)),
-        "tasks.create" => call(raw, |p| tasks_create(state, p)),
+        "tasks.create" => call(raw, |p| tasks_create(state, p, remote)),
         "tasks.update" => call(raw, |p| tasks_update(state, p)),
-        "tasks.comment" => call(raw, |p| tasks_comment(state, p)),
+        "tasks.comment" => call(raw, |p| tasks_comment(state, p, remote)),
         "tasks.comments" => call(raw, |p| tasks_comments(state, p)),
         "runs.list" => call(raw, |p| runs_list(state, p)),
         "runs.get" => call(raw, |p| runs_get(state, p)),
@@ -245,7 +245,7 @@ pub(crate) fn dispatch(
         "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
         "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
         "slash.catalog" => call(raw, |p| crate::slash::catalog(state, p)),
-        "slash.execute" => call(raw, |p| crate::slash::execute(state, p, remote)),
+        "slash.execute" => call(raw, |p| crate::slash::execute_sync(state, p, remote)),
         "harness.commands" => call(raw, |p| {
             Ok(state.harnesses.commands(p, remote, &state.install_events)?)
         }),
@@ -269,8 +269,8 @@ pub(crate) fn dispatch(
         "inbox.mark_all_read" => call(raw, |p| inbox_mark_all_read(state, p)),
         "inbox.answer" => call(raw, |p| inbox_answer(state, p)),
         "assistants.list_threads" => call(raw, |p| assistants_list_threads(state, p)),
-        "assistants.create_thread" => call(raw, |p| assistants_create_thread(state, p)),
-        "assistants.send_message" => call(raw, |p| assistants_send_message(state, p)),
+        "assistants.create_thread" => call(raw, |p| assistants_create_thread(state, p, remote)),
+        "assistants.send_message" => call(raw, |p| assistants_send_message(state, p, remote)),
         "assistants.update_thread" => call(raw, |p| assistants_update_thread(state, p)),
         "assistants.promote_to_task" => call(raw, |p| assistants_promote_to_task(state, p)),
         "fallback.cooldowns" => call(raw, |_: Empty| fallback_cooldowns(state)),
@@ -1211,16 +1211,98 @@ fn assistants_list_threads(
     Ok(AssistantsListThreadsResult { threads })
 }
 
+enum CommentSlash {
+    Send(Option<SlashInvocation>),
+    ControlNotice { notice: String },
+}
+
+fn reject_native_passthrough(inv: Option<SlashInvocation>) -> Outcome<Option<SlashInvocation>> {
+    if let Some(ref i) = inv
+        && i.kind == zerohead_core::SlashKind::HarnessCommand
+        && i.execution_mode == zerohead_core::SlashExecutionMode::NativePassthrough
+    {
+        return Err(RpcError::invalid(
+            "Native harness slash commands are only supported in Standalone Chat.",
+        )
+        .into());
+    }
+    Ok(inv)
+}
+
+fn resolve_comment_slash(
+    state: &AppState,
+    surface: SlashSurface,
+    company_id: &CompanyId,
+    task_id: Option<&TaskId>,
+    agent_id: Option<&AgentId>,
+    text: &str,
+    remote: bool,
+) -> Outcome<CommentSlash> {
+    if !text.starts_with('/') {
+        return Ok(CommentSlash::Send(None));
+    }
+    let res = crate::slash::execute_sync(
+        state,
+        SlashExecuteParams {
+            surface,
+            input: text.to_owned(),
+            company_id: Some(company_id.clone()),
+            agent_id: agent_id.cloned(),
+            task_id: task_id.cloned(),
+            chat_id: None,
+            confirm_agent_update: None,
+        },
+        remote,
+    )?;
+    match res.outcome {
+        SlashOutcome::DispatchReady { invocation, .. } => {
+            Ok(CommentSlash::Send(reject_native_passthrough(invocation)?))
+        }
+        SlashOutcome::ControlNotice { notice, .. } => Ok(CommentSlash::ControlNotice { notice }),
+        SlashOutcome::ConfirmRequired { summary, .. } => Err(RpcError::conflict(summary).into()),
+    }
+}
+
 fn assistants_create_thread(
     state: &AppState,
     p: AssistantsCreateThreadParams,
+    remote: bool,
 ) -> Outcome<AssistantsCreateThreadResult> {
     if p.message.trim().is_empty() {
         return Err(RpcError::invalid("message cannot be empty").into());
     }
+    let invocation = if p.message.starts_with('/') {
+        let res = crate::slash::execute_sync_for_creation(
+            state,
+            SlashExecuteParams {
+                surface: SlashSurface::Assistants,
+                input: p.message.clone(),
+                company_id: Some(p.company_id.clone()),
+                agent_id: Some(p.agent_id.clone()),
+                task_id: None,
+                chat_id: None,
+                confirm_agent_update: None,
+            },
+            remote,
+        )?;
+        match res.outcome {
+            SlashOutcome::DispatchReady { invocation, .. } => {
+                reject_native_passthrough(invocation)?
+            }
+            SlashOutcome::ControlNotice { .. } | SlashOutcome::ConfirmRequired { .. } => {
+                return Err(RpcError::invalid(
+                    "Use slash.execute or an existing thread to run control commands.",
+                )
+                .into());
+            }
+        }
+    } else {
+        None
+    };
     let title = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let db = state.store.company(&p.company_id)?;
-    let (thread, comment) = db.create_chat_thread(&p.agent_id, &p.message, title)?;
+    let (thread, comment) =
+        db.create_chat_thread_with_invocation(&p.agent_id, &p.message, title, invocation.as_ref())?;
     state.engine.publish(
         &p.company_id,
         Event::TaskCreated {
@@ -1239,12 +1321,32 @@ fn assistants_create_thread(
 fn assistants_send_message(
     state: &AppState,
     p: AssistantsSendMessageParams,
+    remote: bool,
 ) -> Outcome<AssistantsSendMessageResult> {
     if p.body.trim().is_empty() {
         return Err(RpcError::invalid("body cannot be empty").into());
     }
+    let invocation = match resolve_comment_slash(
+        state,
+        SlashSurface::Assistants,
+        &p.company_id,
+        Some(&p.thread_id),
+        None,
+        &p.body,
+        remote,
+    )? {
+        CommentSlash::Send(inv) => inv,
+        CommentSlash::ControlNotice { notice } => {
+            let comment =
+                state
+                    .engine
+                    .add_comment(&p.company_id, &Actor::System, &p.thread_id, &notice)?;
+            return Ok(AssistantsSendMessageResult { comment });
+        }
+    };
     let db = state.store.company(&p.company_id)?;
-    let (thread, comment) = db.send_chat_message(&p.thread_id, &p.body)?;
+    let (thread, comment) =
+        db.send_chat_message_with_invocation(&p.thread_id, &p.body, invocation.as_ref())?;
     state
         .engine
         .publish(&p.company_id, Event::TaskUpdated { task: thread });
@@ -1305,6 +1407,8 @@ fn assistants_promote_to_task(
         model_override: None,
         effort_override: None,
         model_override_set_by: None,
+        invoked_skill_path: None,
+        invocation: None,
     };
     let task = db.promote_chat_to_task(&p.thread_id, new)?;
     state
@@ -1319,14 +1423,46 @@ fn tasks_get(state: &AppState, p: TasksGetParams) -> Outcome<TaskResult> {
     })
 }
 
-fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
+fn tasks_create(state: &AppState, p: TasksCreateParams, remote: bool) -> Outcome<TaskResult> {
     if p.kind == Some(TaskKind::Chat) {
         return Err(
             RpcError::invalid("Use assistants.create_thread to start a chat thread.").into(),
         );
     }
+    let title = p.title.trim().to_owned();
+    let (invoked_skill_path, invocation) = if title.starts_with('/') {
+        let res = crate::slash::execute_sync_for_creation(
+            state,
+            SlashExecuteParams {
+                surface: SlashSurface::Tasks,
+                input: title.clone(),
+                company_id: Some(p.company_id.clone()),
+                agent_id: p.assignee_agent_id.clone(),
+                task_id: None,
+                chat_id: None,
+                confirm_agent_update: None,
+            },
+            remote,
+        )?;
+        match res.outcome {
+            SlashOutcome::DispatchReady { invocation, .. } => {
+                match reject_native_passthrough(invocation)? {
+                    Some(inv) => (inv.skill_path.clone(), Some(inv)),
+                    None => (None, None),
+                }
+            }
+            SlashOutcome::ControlNotice { .. } | SlashOutcome::ConfirmRequired { .. } => {
+                return Err(RpcError::invalid(
+                    "Use slash.execute or a task comment to run control commands.",
+                )
+                .into());
+            }
+        }
+    } else {
+        (None, None)
+    };
     let new = NewTask {
-        title: p.title.trim().to_owned(),
+        title,
         description: p.description.unwrap_or_default(),
         status: p.status.unwrap_or(TaskStatus::Todo),
         kind: p.kind.unwrap_or(TaskKind::Work),
@@ -1343,6 +1479,8 @@ fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
         effort_override: p.effort_override.clone(),
         model_override_set_by: (p.model_override.is_some() || p.effort_override.is_some())
             .then_some(Actor::User),
+        invoked_skill_path,
+        invocation,
     };
     let staged =
         crate::attachments::StagedUploads::prepare(state, &p.company_id, p.staged_upload_ids)?;
@@ -1375,15 +1513,44 @@ fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
     Ok(TaskResult { task })
 }
 
-fn tasks_comment(state: &AppState, p: TasksCommentParams) -> Outcome<CommentResult> {
+fn tasks_comment(state: &AppState, p: TasksCommentParams, remote: bool) -> Outcome<CommentResult> {
+    let invocation = if p.body.starts_with('/') {
+        let task = state.store.company(&p.company_id)?.get_task(&p.task_id)?;
+        let surface = if task.kind == TaskKind::Chat {
+            SlashSurface::Assistants
+        } else {
+            SlashSurface::Tasks
+        };
+        match resolve_comment_slash(
+            state,
+            surface,
+            &p.company_id,
+            Some(&p.task_id),
+            None,
+            &p.body,
+            remote,
+        )? {
+            CommentSlash::Send(inv) => inv,
+            CommentSlash::ControlNotice { notice } => {
+                let comment =
+                    state
+                        .engine
+                        .add_comment(&p.company_id, &Actor::System, &p.task_id, &notice)?;
+                return Ok(CommentResult { comment });
+            }
+        }
+    } else {
+        None
+    };
     let staged =
         crate::attachments::StagedUploads::prepare(state, &p.company_id, p.staged_upload_ids)?;
-    let comment = state.engine.add_comment_with_uploads(
+    let comment = state.engine.add_comment_with_uploads_and_invocation(
         &p.company_id,
         &Actor::User,
         &p.task_id,
         &p.body,
         &staged.uploads,
+        invocation.as_ref(),
     )?;
     staged.commit();
     Ok(CommentResult { comment })
@@ -2191,6 +2358,15 @@ mod tests {
         assert_eq!(err.0.code, zerohead_core::ErrorCode::Conflict);
         assert!(!err.0.message.contains(dir.path().to_str().unwrap()));
         assert!(!err.0.message.contains("private-file"));
+        let mode_err = remote(
+            "slash.execute",
+            json!({
+                "surface":"tasks","company_id":company,"agent_id":agent["agent"]["id"],
+                "input":"/mode plan","confirm_agent_update":true
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(mode_err.0.code, zerohead_core::ErrorCode::Conflict);
         server.shutdown().await;
     }
 

@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    AdapterKind, AgentId, CompanyId, SkillConnectorStatus, SkillScope, StandaloneChatId, TaskId,
-    TeamId,
+    AdapterKind, AgentId, CompanyId, SkillConnectorStatus, SkillScope, StandaloneChatId,
+    StandaloneChatMessage, StandaloneChatSummary, TaskId, TeamId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -117,11 +117,15 @@ pub struct SlashInvocation {
     pub command: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<SlashSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_scope: Option<SkillScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_agent_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<AdapterKind>,
 }
@@ -170,6 +174,15 @@ pub struct SlashExecuteParams {
 pub enum SlashOutcome {
     ControlNotice {
         notice: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        updated_chat: Option<Box<StandaloneChatSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        message: Option<Box<StandaloneChatMessage>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        created_thread_id: Option<TaskId>,
     },
     ConfirmRequired {
         summary: String,

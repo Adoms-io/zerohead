@@ -87,6 +87,10 @@ pub type McpBridgeStarter = Arc<
 
 pub type HarnessCommandObserver = Arc<dyn Fn(AdapterKind, &[String]) + Send + Sync>;
 
+/// Reads a disk-discovered harness command's raw Markdown prompt on wakeup (`plan/47` §5).
+pub type HarnessCommandPromptSource =
+    Arc<dyn Fn(AdapterKind, &str) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct EngineConfig {
     /// How often the scheduler looks for work.
@@ -108,6 +112,8 @@ pub struct EngineConfig {
     pub adapters: AdapterSource,
     /// Passive discovery metadata is consumed before the event reaches a company log.
     pub harness_commands: Option<HarnessCommandObserver>,
+    /// Reads disk-discovered harness command prompts when expanding them on task/assistant wakeups.
+    pub harness_command_prompt: Option<HarnessCommandPromptSource>,
     /// The install's OpenRouter key. The default has none, so an agent that needs it waits.
     pub openrouter_key: OpenRouterKeySource,
     /// The zerohead program a run is given as `ZEROHEAD_BIN`, for the zerohead CLI. `None` (the
@@ -127,6 +133,7 @@ impl Default for EngineConfig {
             require_connected_harness: true,
             adapters: Arc::new(zerohead_runner::adapter),
             harness_commands: None,
+            harness_command_prompt: None,
             openrouter_key: Arc::new(|| Ok(None)),
             zerohead_bin: None,
         }

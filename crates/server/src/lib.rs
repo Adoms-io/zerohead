@@ -364,6 +364,10 @@ impl Server {
                 let events = install_events.clone();
                 Arc::new(move |kind, names| harnesses.observe_commands(kind, names, &events))
             }),
+            harness_command_prompt: Some({
+                let harnesses = harnesses.clone();
+                Arc::new(move |kind, name| harnesses.command_prompt(kind, name).ok())
+            }),
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
             mcp_bridge: Some(mcp_bridge_starter),
             openrouter_key: openrouter::key_source(store.clone(), connectors.clone()),

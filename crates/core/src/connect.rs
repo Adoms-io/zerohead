@@ -145,7 +145,13 @@ use crate::ids::{AttachmentId, DeviceId, RemoteId, StandaloneChatId, StandaloneC
 /// `capture.audio_chunk`, `capture.audio_finish`, `capture.audio_abort`, `capture.create`).
 /// 54: install-owned personal skills and extended skill metadata.
 /// 55: cached harness commands and the slash catalog and dispatcher.
-pub const API_LEVEL: u32 = 55;
+/// 56: runtime slash command execution across Standalone Chat, Assistants, Tasks, and Chat Bridge
+/// (`StandaloneChatMessage.{message_kind,invocation}`, `Task.{invoked_skill_path,invocation}`,
+/// `TaskComment.invocation`, and optional `SlashOutcome::ControlNotice` payload fields).
+pub const API_LEVEL: u32 = 56;
+
+/// First level with runtime slash command execution across surfaces.
+pub const SLASH_DISPATCH_API_LEVEL: u32 = 56;
 
 pub const SLASH_COMMANDS_API_LEVEL: u32 = 55;
 
@@ -312,6 +318,7 @@ pub struct RemoteBinding {
 /// `{"event":"connect.changed","seq":43,"data":{"status":{…}}}`.
 /// `remotes.changed` is the list of remembered computers, and it is sent only to connections
 /// that are not themselves remote.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "event", content = "data")]
 #[ts(export)]

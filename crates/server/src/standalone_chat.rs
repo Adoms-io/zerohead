@@ -18,20 +18,23 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use zerohead_core::{
     AdapterKind, CompanyId, EffortLevel, HarnessState, InstallEvent, RpcError, RunEvent,
-    RunOutcome, StandaloneChatCancelParams, StandaloneChatCancelResult, StandaloneChatCreateParams,
-    StandaloneChatCreateResult, StandaloneChatDeleteParams, StandaloneChatDeleteResult,
-    StandaloneChatGetParams, StandaloneChatGetResult, StandaloneChatId, StandaloneChatListParams,
-    StandaloneChatListResult, StandaloneChatMessage, StandaloneChatMessageId,
-    StandaloneChatMessageStatus, StandaloneChatRole, StandaloneChatSendParams,
-    StandaloneChatSendResult, StandaloneChatUpdateParams, StandaloneChatUpdateResult, enum_str,
+    RunOutcome, SkillScope, SlashExecuteParams, SlashExecutionMode, SlashInvocation, SlashKind,
+    SlashOutcome, SlashSurface, StandaloneChatCancelParams, StandaloneChatCancelResult,
+    StandaloneChatCreateParams, StandaloneChatCreateResult, StandaloneChatDeleteParams,
+    StandaloneChatDeleteResult, StandaloneChatGetParams, StandaloneChatGetResult, StandaloneChatId,
+    StandaloneChatListParams, StandaloneChatListResult, StandaloneChatMessage,
+    StandaloneChatMessageId, StandaloneChatMessageStatus, StandaloneChatRole,
+    StandaloneChatSendParams, StandaloneChatSendResult, StandaloneChatSummary,
+    StandaloneChatUpdateParams, StandaloneChatUpdateResult, enum_str,
 };
 use zerohead_engine::agent_config;
 use zerohead_engine::openrouter::{KEY_VAR as OPENROUTER_KEY_VAR, needs_install_key};
 use zerohead_engine::quote_memory;
 use zerohead_runner::{CancelHandle, RunSpec, redact_text};
 use zerohead_store::{
-    ExpectedStandaloneChatConfig, NewStandaloneChat, StandaloneChatFinish, StandaloneChatPatch,
-    StoreError, StoredStandaloneChat, derive_standalone_chat_title,
+    ExpectedStandaloneChatCompaction, ExpectedStandaloneChatConfig, NewStandaloneChat,
+    StandaloneChatFinish, StandaloneChatPatch, StoreError, StoredStandaloneChat,
+    derive_standalone_chat_title,
 };
 
 use crate::AppState;
@@ -44,6 +47,15 @@ const MAX_CONTENT_CHARS: usize = 64_000;
 /// Windows (~32 KiB) and Linux (`MAX_ARG_STRLEN`) command-line limits are never exceeded.
 const MAX_CLI_ARG_MESSAGE_BYTES: usize = 20_000;
 const MAX_CLI_ARG_TRANSCRIPT_CHARS: usize = 18_000;
+/// Exact wrapper overhead `crates/runner/src/codex.rs::prompt_text` adds when `system_append` is set.
+const OPENCODE_WRAPPER_OVERHEAD_BYTES: usize =
+    "# Additional instructions\n\n".len() + "\n\n# Task\n\n".len();
+/// Extra argv overhead for Pi (`--append-system-prompt`, `--`, separators).
+const PI_WRAPPER_OVERHEAD_BYTES: usize = "--append-system-prompt".len() + 4;
+const MAX_COMPACTION_FOCUS_BYTES: usize = 512;
+const MAX_CLI_ARG_SYSTEM_BYTES: usize = 6_000;
+const OMITTED_NOTICE: &str = "(Earlier messages omitted.)\n\n";
+const COMPACTION_INSTRUCTION: &str = "Summarize the conversation above into a concise checkpoint.";
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_TRANSCRIPT_TURNS: u32 = 24;
 const MAX_TRANSCRIPT_CHARS: usize = 24_000;
@@ -229,7 +241,12 @@ impl StandaloneChatRuntime {
 }
 
 /// Dispatches a `standalone_chat.*` RPC method. Allowed on both local and remote Connect sessions.
-pub(crate) async fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Value> {
+pub(crate) async fn dispatch(
+    state: &AppState,
+    method: &str,
+    raw: Value,
+    remote: bool,
+) -> Outcome<Value> {
     match method {
         "standalone_chat.list" => {
             let p: StandaloneChatListParams = rpc::params(raw)?;
@@ -241,11 +258,11 @@ pub(crate) async fn dispatch(state: &AppState, method: &str, raw: Value) -> Outc
         }
         "standalone_chat.create" => {
             let p: StandaloneChatCreateParams = rpc::params(raw)?;
-            rpc::result(create(state, p).await?)
+            rpc::result(create(state, p, remote).await?)
         }
         "standalone_chat.send" => {
             let p: StandaloneChatSendParams = rpc::params(raw)?;
-            rpc::result(send(state, p).await?)
+            rpc::result(send(state, p, remote).await?)
         }
         "standalone_chat.cancel" => {
             let p: StandaloneChatCancelParams = rpc::params(raw)?;
@@ -319,13 +336,36 @@ fn validate_content(raw: &str) -> Outcome<String> {
     Ok(raw.to_owned())
 }
 
+fn cli_prompt_overhead_bytes(adapter: AdapterKind, system_append: &str) -> usize {
+    match adapter {
+        AdapterKind::Opencode => system_append.len() + OPENCODE_WRAPPER_OVERHEAD_BYTES,
+        AdapterKind::Pi => system_append.len() + PI_WRAPPER_OVERHEAD_BYTES,
+        _ => 0,
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn validate_content_for_adapter(adapter: AdapterKind, content: &str) -> Outcome<()> {
-    if is_cli_arg_adapter(adapter) && content.len() > MAX_CLI_ARG_MESSAGE_BYTES {
-        return Err(RpcError::invalid(format!(
-            "Message is too long for {} (maximum {MAX_CLI_ARG_MESSAGE_BYTES} bytes).",
-            enum_str(&adapter)
-        ))
-        .into());
+    if is_cli_arg_adapter(adapter) {
+        let min_overhead = cli_prompt_overhead_bytes(adapter, INDEPENDENT_SYSTEM_PROMPT);
+        let max_bytes = MAX_CLI_ARG_MESSAGE_BYTES.saturating_sub(min_overhead);
+        if content.len() > max_bytes {
+            return Err(RpcError::invalid(format!(
+                "Message is too long for {} (maximum {max_bytes} bytes with system instructions).",
+                enum_str(&adapter)
+            ))
+            .into());
+        }
     }
     Ok(())
 }
@@ -433,6 +473,7 @@ async fn get(state: &AppState, p: StandaloneChatGetParams) -> Outcome<Standalone
 async fn create(
     state: &AppState,
     p: StandaloneChatCreateParams,
+    remote: bool,
 ) -> Outcome<StandaloneChatCreateResult> {
     let normalized_model = p
         .model
@@ -446,7 +487,9 @@ async fn create(
     let initial_message = match p.initial_message {
         Some(ref msg) => {
             let validated = validate_content(msg)?;
-            validate_content_for_adapter(p.adapter, &validated)?;
+            if !validated.starts_with('/') {
+                validate_content_for_adapter(p.adapter, &validated)?;
+            }
             Some(validated)
         }
         None => None,
@@ -455,14 +498,18 @@ async fn create(
     let title = match p.title {
         Some(ref t) => validate_title(t)?,
         None => match initial_message.as_deref() {
-            Some(msg) => derive_standalone_chat_title(msg),
-            None => "New chat".to_owned(),
+            Some(msg) if !msg.starts_with('/') => derive_standalone_chat_title(msg),
+            _ => "New chat".to_owned(),
         },
     };
 
-    // If an initial message will be sent immediately, verify harness & OpenRouter readiness
-    // before persisting the chat.
-    if initial_message.is_some() {
+    // For plain initial messages, verify harness & OpenRouter readiness before persisting the
+    // chat. Leading `/` inputs may be zero-token control commands (e.g. `/cost`, `/skills`)
+    // that do not require a connected harness; turns still verify readiness and clean up on error.
+    if initial_message
+        .as_deref()
+        .is_some_and(|msg| !msg.starts_with('/'))
+    {
         check_turn_readiness(state, p.adapter, &prepared_config).await?;
     }
 
@@ -485,12 +532,23 @@ async fn create(
     .await?;
 
     if let Some(content) = initial_message {
-        match start_turn(state, chat.id.clone(), content).await {
-            Ok((summary, user_msg, asst_msg)) => Ok(StandaloneChatCreateResult {
+        match dispatch_chat_message(state, chat.id.clone(), content, remote).await {
+            Ok(DispatchedChatMessage::Turn {
+                summary,
+                user_message,
+                assistant_message,
+            }) => Ok(StandaloneChatCreateResult {
                 chat: summary,
-                user_message: Some(user_msg),
-                assistant_message: Some(asst_msg),
+                user_message: Some(*user_message),
+                assistant_message: Some(*assistant_message),
             }),
+            Ok(DispatchedChatMessage::Notice { summary, message }) => {
+                Ok(StandaloneChatCreateResult {
+                    chat: summary,
+                    user_message: None,
+                    assistant_message: Some(*message),
+                })
+            }
             Err(err) => {
                 // Clean up the just-created empty chat so failed initial sends never leave a ghost.
                 let store = state.store.clone();
@@ -518,13 +576,151 @@ async fn create(
     }
 }
 
-async fn send(state: &AppState, p: StandaloneChatSendParams) -> Outcome<StandaloneChatSendResult> {
-    let content = validate_content(&p.content)?;
-    let (_summary, user_message, assistant_message) = start_turn(state, p.chat_id, content).await?;
-    Ok(StandaloneChatSendResult {
-        user_message,
-        assistant_message,
+enum DispatchedChatMessage {
+    Turn {
+        summary: StandaloneChatSummary,
+        user_message: Box<StandaloneChatMessage>,
+        assistant_message: Box<StandaloneChatMessage>,
+    },
+    Notice {
+        summary: StandaloneChatSummary,
+        message: Box<StandaloneChatMessage>,
+    },
+}
+
+async fn dispatch_chat_message(
+    state: &AppState,
+    chat_id: StandaloneChatId,
+    content: String,
+    remote: bool,
+) -> Outcome<DispatchedChatMessage> {
+    if content.starts_with('/') {
+        let resolution = crate::slash::resolve_chat_input(
+            state,
+            SlashExecuteParams {
+                surface: SlashSurface::Chat,
+                input: content.clone(),
+                company_id: None,
+                agent_id: None,
+                task_id: None,
+                chat_id: Some(chat_id.clone()),
+                confirm_agent_update: None,
+            },
+            remote,
+        )
+        .await?;
+        return match resolution {
+            crate::slash::ChatSlashResolution::CompactChat {
+                chat_id,
+                focus,
+                invocation,
+            } => match start_compaction(state, chat_id, focus, invocation).await? {
+                CompactionOutcome::Empty { summary, message } => {
+                    Ok(DispatchedChatMessage::Notice { summary, message })
+                }
+                CompactionOutcome::Started {
+                    summary,
+                    user_message,
+                    assistant_message,
+                    ..
+                } => Ok(DispatchedChatMessage::Turn {
+                    summary,
+                    user_message,
+                    assistant_message,
+                }),
+            },
+            crate::slash::ChatSlashResolution::Ready {
+                result,
+                chat_snapshot,
+            } => match result.outcome {
+                SlashOutcome::ControlNotice {
+                    updated_chat: Some(summary),
+                    message: Some(msg),
+                    ..
+                } => Ok(DispatchedChatMessage::Notice {
+                    summary: *summary,
+                    message: msg,
+                }),
+                SlashOutcome::ControlNotice {
+                    message: Some(msg), ..
+                } => {
+                    let store = state.store.clone();
+                    let cid = chat_id.clone();
+                    let summary = blocking(move || {
+                        store
+                            .get_standalone_chat_summary(&cid)
+                            .map_err(map_store_error)
+                    })
+                    .await?;
+                    Ok(DispatchedChatMessage::Notice {
+                        summary,
+                        message: msg,
+                    })
+                }
+                SlashOutcome::ControlNotice { .. } => {
+                    Err(RpcError::invalid("Choose a chat first.").into())
+                }
+                SlashOutcome::ConfirmRequired { summary, .. } => {
+                    Err(RpcError::conflict(summary).into())
+                }
+                SlashOutcome::DispatchReady {
+                    invocation,
+                    expanded_prompt_preview,
+                } => {
+                    let prompt_content = expanded_prompt_preview.unwrap_or_else(|| content.clone());
+                    let is_native = invocation
+                        .as_ref()
+                        .is_some_and(|i| i.execution_mode == SlashExecutionMode::NativePassthrough);
+                    let (summary, user_message, assistant_message) = start_turn_with_input(
+                        state,
+                        chat_id,
+                        TurnInput {
+                            display_content: content,
+                            prompt_content,
+                            invocation,
+                            disable_slash_commands: !is_native,
+                            expected_config: chat_snapshot,
+                            compaction: None,
+                        },
+                    )
+                    .await?;
+                    Ok(DispatchedChatMessage::Turn {
+                        summary,
+                        user_message: Box::new(user_message),
+                        assistant_message: Box::new(assistant_message),
+                    })
+                }
+            },
+        };
+    }
+    let (summary, user_message, assistant_message) = start_turn(state, chat_id, content).await?;
+    Ok(DispatchedChatMessage::Turn {
+        summary,
+        user_message: Box::new(user_message),
+        assistant_message: Box::new(assistant_message),
     })
+}
+
+async fn send(
+    state: &AppState,
+    p: StandaloneChatSendParams,
+    remote: bool,
+) -> Outcome<StandaloneChatSendResult> {
+    let content = validate_content(&p.content)?;
+    match dispatch_chat_message(state, p.chat_id, content, remote).await? {
+        DispatchedChatMessage::Turn {
+            user_message,
+            assistant_message,
+            ..
+        } => Ok(StandaloneChatSendResult {
+            user_message: *user_message,
+            assistant_message: *assistant_message,
+        }),
+        DispatchedChatMessage::Notice { message, .. } => Ok(StandaloneChatSendResult {
+            user_message: (*message).clone(),
+            assistant_message: *message,
+        }),
+    }
 }
 
 async fn cancel(
@@ -675,51 +871,404 @@ async fn check_turn_readiness(
     }
 }
 
+/// Outcome of launching or short-circuiting `/compact` on a standalone chat.
+pub(crate) enum CompactionOutcome {
+    Empty {
+        summary: StandaloneChatSummary,
+        message: Box<StandaloneChatMessage>,
+    },
+    Started {
+        summary: StandaloneChatSummary,
+        user_message: Box<StandaloneChatMessage>,
+        assistant_message: Box<StandaloneChatMessage>,
+        compacted_count: usize,
+    },
+}
+
+struct CompactionSnapshot {
+    adapter: AdapterKind,
+    model: Option<String>,
+    effort: Option<EffortLevel>,
+    company_id: Option<CompanyId>,
+    context_reset_before_message_id: Option<StandaloneChatMessageId>,
+    compacted_up_to_message_id: Option<StandaloneChatMessageId>,
+    latest_message_id: Option<StandaloneChatMessageId>,
+}
+
+struct CompactionRequest {
+    compacted_count: usize,
+    covered_up_to_message_id: Option<StandaloneChatMessageId>,
+    prompt_override: String,
+    system_override: String,
+    invocation: SlashInvocation,
+    snapshot: CompactionSnapshot,
+}
+
+struct TurnInput {
+    display_content: String,
+    prompt_content: String,
+    invocation: Option<SlashInvocation>,
+    disable_slash_commands: bool,
+    expected_config: Option<crate::slash::ChatConfigSnapshot>,
+    compaction: Option<CompactionRequest>,
+}
+
+struct CompactionPromptPlan {
+    prompt: String,
+    covered_count: usize,
+    covered_up_to_message_id: Option<StandaloneChatMessageId>,
+}
+
+fn build_compaction_system_prompt(focus: Option<&str>) -> String {
+    let mut system_override = "Summarize the conversation below into a concise, accurate \
+        checkpoint that preserves key facts, decisions, code references, constraints, and open \
+        questions. Reply with the summary only."
+        .to_owned();
+    let focus_trimmed = focus
+        .map(sanitize_prompt_label)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8_bytes(&s, MAX_COMPACTION_FOCUS_BYTES).to_owned());
+    if let Some(ref f) = focus_trimmed {
+        system_override.push_str("\nFocus especially on: ");
+        system_override.push_str(f);
+    }
+    system_override
+}
+
+/// Builds a compaction prompt over a contiguous prefix of the oldest uncompacted `messages`
+/// that strictly fits both the char cap and (for `opencode`/`pi`) the UTF-8 byte ceiling
+/// including `system_override` and CLI wrapper overhead.
+fn build_compaction_prompt(
+    adapter: AdapterKind,
+    prior_summary: Option<&str>,
+    messages: &[StandaloneChatMessage],
+    system_override: &str,
+) -> std::result::Result<CompactionPromptPlan, RpcError> {
+    let max_chars = if is_cli_arg_adapter(adapter) {
+        MAX_CLI_ARG_TRANSCRIPT_CHARS
+    } else {
+        MAX_TRANSCRIPT_CHARS
+    };
+    let max_bytes = if is_cli_arg_adapter(adapter) {
+        Some(
+            MAX_CLI_ARG_MESSAGE_BYTES
+                .saturating_sub(cli_prompt_overhead_bytes(adapter, system_override)),
+        )
+    } else {
+        None
+    };
+
+    let footer = format!("User:\n{COMPACTION_INSTRUCTION}");
+    let footer_chars = footer.chars().count();
+    let footer_bytes = footer.len();
+    if footer_chars > max_chars || max_bytes.is_some_and(|limit| footer_bytes > limit) {
+        return Err(RpcError::invalid(
+            "Compaction focus is too long for this tool's prompt limit.",
+        ));
+    }
+
+    // Preserve the entire prior summary without truncation; fail cleanly if it leaves no room
+    // for new messages.
+    let summary_prefix = prior_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Earlier conversation summary:\n{s}\n\n"));
+
+    let mut used_chars = footer_chars + summary_prefix.as_deref().map_or(0, |s| s.chars().count());
+    let mut used_bytes = footer_bytes + summary_prefix.as_deref().map_or(0, str::len);
+    if used_chars > max_chars || max_bytes.is_some_and(|limit| used_bytes > limit) {
+        return Err(RpcError::invalid(
+            "The existing compaction summary exceeds this tool's prompt limit; use /new to start a fresh context.",
+        ));
+    }
+
+    let mut kept_blocks: Vec<String> = Vec::new();
+    let mut covered_count = 0usize;
+    let mut covered_up_to: Option<StandaloneChatMessageId> = None;
+
+    for msg in messages {
+        let trimmed = msg.content.trim();
+        if trimmed.is_empty() {
+            covered_count += 1;
+            covered_up_to = Some(msg.id.clone());
+            continue;
+        }
+        let speaker = match msg.role {
+            StandaloneChatRole::User => "User",
+            StandaloneChatRole::Assistant => "Assistant",
+        };
+        let block = format!("{speaker}:\n{trimmed}");
+        let add_chars = block.chars().count() + 2;
+        let add_bytes = block.len() + 2;
+        if used_chars + add_chars > max_chars
+            || max_bytes.is_some_and(|limit| used_bytes + add_bytes > limit)
+        {
+            break;
+        }
+        used_chars += add_chars;
+        used_bytes += add_bytes;
+        kept_blocks.push(block);
+        covered_count += 1;
+        covered_up_to = Some(msg.id.clone());
+    }
+
+    if !messages.is_empty() && covered_count == 0 {
+        return Err(RpcError::invalid(
+            "The next uncompacted message exceeds this tool's prompt limit and cannot be compacted.",
+        ));
+    }
+
+    let mut prompt = String::new();
+    if let Some(prefix) = summary_prefix {
+        prompt.push_str(&prefix);
+    }
+    for block in kept_blocks {
+        prompt.push_str(&block);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(&footer);
+
+    Ok(CompactionPromptPlan {
+        prompt,
+        covered_count,
+        covered_up_to_message_id: covered_up_to,
+    })
+}
+
+/// Starts a single-turn compaction run (`/compact [focus]`) with locked-down read-only config.
+pub(crate) async fn start_compaction(
+    state: &AppState,
+    chat_id: StandaloneChatId,
+    focus: Option<String>,
+    invocation: SlashInvocation,
+) -> Outcome<CompactionOutcome> {
+    let store = state.store.clone();
+    let cid = chat_id.clone();
+    let (stored, messages, latest_message_id) = blocking(move || {
+        store
+            .standalone_chat_compaction_snapshot(&cid, 200)
+            .map_err(map_store_error)
+    })
+    .await?;
+
+    let has_prior_summary = stored
+        .compaction_summary
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if messages.is_empty() {
+        let notice = if has_prior_summary {
+            "Nothing new to compact.".to_owned()
+        } else {
+            "Nothing to compact yet.".to_owned()
+        };
+        let store = state.store.clone();
+        let cid = chat_id.clone();
+        let inv = invocation.clone();
+        let notice_for_db = notice.clone();
+        let (summary, message) = blocking(move || {
+            store
+                .append_standalone_chat_notice(&cid, &notice_for_db, &inv)
+                .map_err(map_store_error)
+        })
+        .await?;
+        state
+            .standalone_chat
+            .emit(InstallEvent::StandaloneChatUpdated {
+                chat: Box::new(summary.clone()),
+                message: Some(message.clone()),
+            });
+        return Ok(CompactionOutcome::Empty {
+            summary,
+            message: Box::new(message),
+        });
+    }
+
+    let system_override = build_compaction_system_prompt(focus.as_deref());
+    let plan = build_compaction_prompt(
+        stored.chat.adapter,
+        stored.compaction_summary.as_deref(),
+        &messages,
+        &system_override,
+    )?;
+    let compacted_count = plan.covered_count;
+    let covered_up_to_message_id = plan
+        .covered_up_to_message_id
+        .or_else(|| stored.compacted_up_to_message_id.clone());
+
+    let display_content = match focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => format!("/compact {f}"),
+        None => "/compact".to_owned(),
+    };
+
+    let snapshot = CompactionSnapshot {
+        adapter: stored.chat.adapter,
+        model: stored.chat.model.clone(),
+        effort: stored.chat.effort,
+        company_id: stored.chat.company_id.clone(),
+        context_reset_before_message_id: stored.context_reset_before_message_id.clone(),
+        compacted_up_to_message_id: stored.compacted_up_to_message_id.clone(),
+        latest_message_id,
+    };
+
+    let (summary, user_message, assistant_message) = start_turn_with_input(
+        state,
+        chat_id,
+        TurnInput {
+            display_content,
+            prompt_content: plan.prompt.clone(),
+            invocation: Some(invocation.clone()),
+            disable_slash_commands: true,
+            expected_config: None,
+            compaction: Some(CompactionRequest {
+                compacted_count,
+                covered_up_to_message_id,
+                prompt_override: plan.prompt,
+                system_override,
+                invocation,
+                snapshot,
+            }),
+        },
+    )
+    .await?;
+    Ok(CompactionOutcome::Started {
+        summary,
+        user_message: Box::new(user_message),
+        assistant_message: Box::new(assistant_message),
+        compacted_count,
+    })
+}
+
 async fn start_turn(
     state: &AppState,
     chat_id: StandaloneChatId,
     content: String,
 ) -> Outcome<(
-    zerohead_core::StandaloneChatSummary,
+    StandaloneChatSummary,
     StandaloneChatMessage,
     StandaloneChatMessage,
 )> {
-    // Load chat and verify harness + OpenRouter readiness before inserting messages.
-    let store = state.store.clone();
-    let id_for_read = chat_id.clone();
-    let stored = blocking(move || {
-        store
-            .get_standalone_chat_internal(&id_for_read)
-            .map_err(map_store_error)
-    })
-    .await?;
+    start_turn_with_input(
+        state,
+        chat_id,
+        TurnInput {
+            display_content: content.clone(),
+            prompt_content: content,
+            invocation: None,
+            disable_slash_commands: false,
+            expected_config: None,
+            compaction: None,
+        },
+    )
+    .await
+}
 
-    validate_content_for_adapter(stored.chat.adapter, &content)?;
-    let prepared_config = validate_adapter_config(
-        stored.chat.adapter,
-        stored.chat.model.as_deref(),
-        stored.chat.effort,
-    )?;
-    let openrouter_key = check_turn_readiness(state, stored.chat.adapter, &prepared_config).await?;
+async fn start_turn_with_input(
+    state: &AppState,
+    chat_id: StandaloneChatId,
+    input: TurnInput,
+) -> Outcome<(
+    StandaloneChatSummary,
+    StandaloneChatMessage,
+    StandaloneChatMessage,
+)> {
+    // Use the exact snapshot captured during compaction planning or slash resolution so concurrent
+    // adapter/model/effort/company changes are caught atomically at turn reservation.
+    let (expected_adapter, expected_model, expected_effort, expected_company_id) =
+        if let Some(ref comp) = input.compaction {
+            (
+                comp.snapshot.adapter,
+                comp.snapshot.model.clone(),
+                comp.snapshot.effort,
+                comp.snapshot.company_id.clone(),
+            )
+        } else if let Some(ref snap) = input.expected_config {
+            (
+                snap.adapter,
+                snap.model.clone(),
+                snap.effort,
+                snap.company_id.clone(),
+            )
+        } else {
+            let store = state.store.clone();
+            let id_for_read = chat_id.clone();
+            let stored = blocking(move || {
+                store
+                    .get_standalone_chat_internal(&id_for_read)
+                    .map_err(map_store_error)
+            })
+            .await?;
+            (
+                stored.chat.adapter,
+                stored.chat.model,
+                stored.chat.effort,
+                stored.chat.company_id,
+            )
+        };
+
+    if let Some(ref comp) = input.compaction {
+        if is_cli_arg_adapter(expected_adapter) {
+            let total_bytes = cli_prompt_overhead_bytes(expected_adapter, &comp.system_override)
+                + comp.prompt_override.len();
+            if total_bytes > MAX_CLI_ARG_MESSAGE_BYTES {
+                return Err(RpcError::invalid(format!(
+                    "Compaction prompt exceeds {}'s {MAX_CLI_ARG_MESSAGE_BYTES} byte CLI limit.",
+                    enum_str(&expected_adapter)
+                ))
+                .into());
+            }
+        }
+    } else {
+        validate_content_for_adapter(expected_adapter, &input.prompt_content)?;
+    }
+    let prepared_config =
+        validate_adapter_config(expected_adapter, expected_model.as_deref(), expected_effort)?;
+    let openrouter_key = check_turn_readiness(state, expected_adapter, &prepared_config).await?;
 
     let store = state.store.clone();
     let id_for_turn = chat_id.clone();
-    let content_for_db = content.clone();
-    let expected_adapter = stored.chat.adapter;
-    let expected_model = stored.chat.model.clone();
-    let expected_effort = stored.chat.effort;
+    let content_for_db = input.display_content.clone();
+    let invocation_for_db = input.invocation.clone();
+    let compaction_snapshot = input.compaction.as_ref().map(|c| {
+        (
+            c.snapshot.context_reset_before_message_id.clone(),
+            c.snapshot.compacted_up_to_message_id.clone(),
+            c.snapshot.latest_message_id.clone(),
+        )
+    });
     let (summary, user_msg, asst_msg, stored_after) = blocking(move || {
-        store
-            .begin_standalone_chat_turn(
-                &id_for_turn,
-                &content_for_db,
-                Some(ExpectedStandaloneChatConfig {
-                    adapter: expected_adapter,
-                    model: expected_model.as_deref(),
-                    effort: expected_effort,
-                }),
-            )
-            .map_err(map_store_error)
+        let expected_cfg = ExpectedStandaloneChatConfig {
+            adapter: expected_adapter,
+            model: expected_model.as_deref(),
+            effort: expected_effort,
+            company_id: expected_company_id.as_ref(),
+        };
+        if let Some((comp_reset, comp_up_to, comp_latest)) = compaction_snapshot {
+            let inv = invocation_for_db
+                .as_ref()
+                .ok_or_else(|| RpcError::internal("missing compaction invocation"))?;
+            store
+                .begin_standalone_chat_compaction_turn(
+                    &id_for_turn,
+                    &content_for_db,
+                    inv,
+                    ExpectedStandaloneChatCompaction {
+                        config: expected_cfg,
+                        context_reset_before_message_id: comp_reset.as_ref(),
+                        compacted_up_to_message_id: comp_up_to.as_ref(),
+                        latest_message_id: comp_latest.as_ref(),
+                    },
+                )
+                .map_err(map_store_error)
+        } else {
+            store
+                .begin_standalone_chat_turn_with_invocation(
+                    &id_for_turn,
+                    &content_for_db,
+                    invocation_for_db.as_ref(),
+                    Some(expected_cfg),
+                )
+                .map_err(map_store_error)
+        }
     })
     .await?;
 
@@ -754,7 +1303,7 @@ async fn start_turn(
                 stored_after,
                 user_id,
                 asst_id,
-                content,
+                input,
                 prepared_config,
                 openrouter_key,
             )
@@ -772,7 +1321,7 @@ async fn run_turn(
     stored: StoredStandaloneChat,
     user_message_id: StandaloneChatMessageId,
     assistant_message_id: StandaloneChatMessageId,
-    user_content: String,
+    input: TurnInput,
     mut run_config: Value,
     openrouter_key: Option<zeroize::Zeroizing<String>>,
 ) {
@@ -815,10 +1364,23 @@ async fn run_turn(
     let store = state.store.clone();
     let engine = state.engine.clone();
     let chat_id_for_prep = chat_id.clone();
+    let user_message_id_for_prep = user_message_id.clone();
     let company_id = stored.chat.company_id.clone();
     let company_name = stored.company_name.clone();
     let session_id = stored.harness_session_id.clone();
-    let user_content_for_prep = user_content.clone();
+    let compaction_summary = stored.compaction_summary.clone();
+    let is_compaction = input.compaction.is_some();
+    let is_native_passthrough = input
+        .invocation
+        .as_ref()
+        .is_some_and(|i| i.execution_mode == SlashExecutionMode::NativePassthrough);
+    let disable_slash_commands = input.disable_slash_commands;
+    let prompt_content_for_prep = input.prompt_content.clone();
+    let display_content_for_prep = input.display_content.clone();
+    let compaction_override = input
+        .compaction
+        .as_ref()
+        .map(|c| (c.prompt_override.clone(), c.system_override.clone()));
     let run_config_for_prep = run_config.clone();
     let turn_for_prep = Arc::clone(&turn);
     let shutdown_for_prep = state.shutdown.clone();
@@ -849,32 +1411,45 @@ async fn run_turn(
             None
         };
 
-        let resume_session = if adapter_kind == AdapterKind::Pi {
-            None
-        } else {
-            session_id
-        };
+        let (resume_session, prompt, system_append) =
+            if let Some((comp_prompt, comp_system)) = compaction_override {
+                (None, comp_prompt, comp_system)
+            } else {
+                let resume_session = if adapter_kind == AdapterKind::Pi {
+                    None
+                } else {
+                    session_id
+                };
 
-        let prompt = if resume_session.is_some() {
-            user_content_for_prep.clone()
-        } else {
-            let prior = store
-                .recent_standalone_chat_messages(
-                    &chat_id_for_prep,
-                    &user_message_id,
-                    MAX_TRANSCRIPT_TURNS,
-                )
-                .unwrap_or_default();
-            assemble_transcript_bounded(&prior, &user_content_for_prep, max_transcript_chars)
-        };
-
-        let system_append = build_system_prompt(
-            &store,
-            &engine,
-            company_id.as_ref(),
-            company_name.as_deref(),
-            &user_content_for_prep,
-        );
+                let raw_system = build_system_prompt(
+                    &store,
+                    &engine,
+                    company_id.as_ref(),
+                    company_name.as_deref(),
+                    &display_content_for_prep,
+                );
+                let prior = if resume_session.is_some() {
+                    Vec::new()
+                } else {
+                    store
+                        .recent_standalone_chat_messages(
+                            &chat_id_for_prep,
+                            &user_message_id_for_prep,
+                            MAX_TRANSCRIPT_TURNS,
+                        )
+                        .unwrap_or_default()
+                };
+                let (prompt, system_append) = assemble_turn_prompt_and_system(
+                    adapter_kind,
+                    resume_session.is_some(),
+                    raw_system,
+                    compaction_summary.as_deref(),
+                    &prior,
+                    &prompt_content_for_prep,
+                    max_transcript_chars,
+                )?;
+                (resume_session, prompt, system_append)
+            };
 
         Ok((
             cwd,
@@ -930,6 +1505,15 @@ async fn run_turn(
         && let Some(obj) = run_config.as_object_mut()
     {
         obj.insert("resolved_model".into(), Value::String(resolved_model));
+    }
+    if adapter_kind == AdapterKind::Antigravity
+        && let Some(obj) = run_config.as_object_mut()
+    {
+        if disable_slash_commands {
+            obj.insert("disable_slash_commands".into(), Value::Bool(true));
+        } else if is_native_passthrough {
+            obj.insert("disable_slash_commands".into(), Value::Bool(false));
+        }
     }
 
     let was_resumed = resume_session.is_some();
@@ -989,6 +1573,33 @@ async fn run_turn(
         }
     };
 
+    // Record personal skill usage only after the adapter actually starts.
+    if let Some(inv) = input.invocation.as_ref()
+        && inv.kind == SlashKind::Skill
+        && matches!(
+            inv.skill_scope,
+            Some(SkillScope::Personal | SkillScope::PersonalExternal)
+        )
+        && let Some(path) = inv.skill_path.as_deref()
+    {
+        let store = state.store.clone();
+        let path_owned = path.to_owned();
+        let cid = chat_id.clone();
+        let uid = user_message_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = store.record_personal_skill_use(&path_owned, Some(&cid), Some(&uid))
+            {
+                tracing::warn!(
+                    chat = %cid,
+                    skill = %path_owned,
+                    %error,
+                    "could not record personal skill use after chat turn start"
+                );
+            }
+        })
+        .await;
+    }
+
     turn.attach_runner(handle.cancel.clone());
 
     let mut full_text = String::new();
@@ -1046,18 +1657,23 @@ async fn run_turn(
                         }).await;
                     }
                     RunEvent::Session { id } => {
-                        let store = state.store.clone();
-                        let cid = chat_id.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = store.set_standalone_chat_session(&cid, Some(&id));
-                        }).await;
+                        if !is_compaction {
+                            let store = state.store.clone();
+                            let cid = chat_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = store.set_standalone_chat_session(&cid, Some(&id));
+                            })
+                            .await;
+                        }
                     }
                     RunEvent::Text { text } => {
                         let safe = redact_text(&text, &secrets);
                         if !safe.is_empty() {
                             emitted_any_text = true;
                             full_text.push_str(&safe);
-                            pending_delta.push_str(&safe);
+                            if !is_compaction {
+                                pending_delta.push_str(&safe);
+                            }
                             pending_activity = None;
                         }
                     }
@@ -1177,6 +1793,79 @@ async fn run_turn(
             "Previous session expired; send again or click Retry to continue with fresh context."
                 .to_owned(),
         );
+    }
+
+    if let Some(comp) = input.compaction {
+        let store = state.store.clone();
+        let cid = chat_id.clone();
+        let mid = assistant_message_id.clone();
+        if status == StandaloneChatMessageStatus::Complete && !final_content.trim().is_empty() {
+            let noun = if comp.compacted_count == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            let notice = format!(
+                "Compacted {} earlier {noun} into a summary checkpoint.",
+                comp.compacted_count
+            );
+            let summary_text = final_content.trim().to_owned();
+            let checkpoint_id = comp.covered_up_to_message_id.unwrap_or_else(|| mid.clone());
+            let inv = comp.invocation;
+            if let Ok(Ok((summary, message))) = tokio::task::spawn_blocking(move || {
+                store.finish_standalone_chat_compaction(
+                    &cid,
+                    &mid,
+                    &summary_text,
+                    &checkpoint_id,
+                    &notice,
+                    &inv,
+                    input_tokens,
+                    output_tokens,
+                    cost_e7,
+                )
+            })
+            .await
+            {
+                state
+                    .standalone_chat
+                    .emit(InstallEvent::StandaloneChatUpdated {
+                        chat: Box::new(summary),
+                        message: Some(message),
+                    });
+            }
+        } else {
+            let err_msg = error.or_else(|| {
+                (status == StandaloneChatMessageStatus::Complete)
+                    .then(|| "Compaction returned an empty summary.".to_owned())
+            });
+            let fail_status = if status == StandaloneChatMessageStatus::Cancelled {
+                StandaloneChatMessageStatus::Cancelled
+            } else {
+                StandaloneChatMessageStatus::Failed
+            };
+            let finish = StandaloneChatFinish {
+                content: String::new(),
+                status: fail_status,
+                error: err_msg,
+                input_tokens,
+                output_tokens,
+                cost_e7,
+            };
+            if let Ok(Ok((summary, message))) = tokio::task::spawn_blocking(move || {
+                store.finish_standalone_chat_turn(&cid, &mid, finish)
+            })
+            .await
+            {
+                state
+                    .standalone_chat
+                    .emit(InstallEvent::StandaloneChatUpdated {
+                        chat: Box::new(summary),
+                        message: Some(message),
+                    });
+            }
+        }
+        return;
     }
 
     let (final_content, raw_attach_items) = if status == StandaloneChatMessageStatus::Complete {
@@ -1503,52 +2192,200 @@ fn resolve_cursor_model(store: &zerohead_store::Store, run_config: &Value) -> Op
     (saved_model != Some(resolved.as_str())).then_some(resolved)
 }
 
-fn assemble_transcript_bounded(
+fn assemble_turn_prompt_and_system(
+    adapter: AdapterKind,
+    resumed: bool,
+    mut system_append: String,
+    compaction_summary: Option<&str>,
     prior: &[StandaloneChatMessage],
     current_user_message: &str,
     max_chars: usize,
-) -> String {
-    let mut blocks: Vec<String> = Vec::new();
-    for msg in prior {
-        if msg.content.trim().is_empty() {
-            continue;
-        }
-        let speaker = match msg.role {
-            StandaloneChatRole::User => "User",
-            StandaloneChatRole::Assistant => "Assistant",
+) -> std::result::Result<(String, String), String> {
+    if !is_cli_arg_adapter(adapter) {
+        let prompt = if resumed {
+            current_user_message.to_owned()
+        } else {
+            assemble_transcript_with_summary(
+                compaction_summary,
+                prior,
+                current_user_message,
+                max_chars,
+                None,
+            )?
         };
-        blocks.push(format!("{speaker}:\n{}", msg.content.trim()));
+        return Ok((prompt, system_append));
+    }
+
+    // For CLI-arg adapters (`opencode`, `pi`), budget the FINAL command-line prompt argument(s)
+    // strictly in UTF-8 bytes including wrapper overhead, system prompt, summary, and transcript.
+    let wrapper = match adapter {
+        AdapterKind::Opencode => OPENCODE_WRAPPER_OVERHEAD_BYTES,
+        AdapterKind::Pi => PI_WRAPPER_OVERHEAD_BYTES,
+        _ => 0,
+    };
+    let min_system_bytes = INDEPENDENT_SYSTEM_PROMPT.len();
+    if current_user_message.len() + min_system_bytes + wrapper > MAX_CLI_ARG_MESSAGE_BYTES {
+        return Err(format!(
+            "Message is too long for {} (exceeds {} byte CLI limit).",
+            enum_str(&adapter),
+            MAX_CLI_ARG_MESSAGE_BYTES
+        ));
+    }
+    let max_system_bytes = MAX_CLI_ARG_MESSAGE_BYTES
+        .saturating_sub(wrapper)
+        .saturating_sub(current_user_message.len())
+        .min(MAX_CLI_ARG_SYSTEM_BYTES)
+        .max(min_system_bytes);
+    if system_append.len() > max_system_bytes {
+        system_append = truncate_utf8_bytes(&system_append, max_system_bytes).to_owned();
+    }
+    let max_prompt_bytes = MAX_CLI_ARG_MESSAGE_BYTES
+        .saturating_sub(cli_prompt_overhead_bytes(adapter, &system_append));
+    let prompt = if resumed {
+        if current_user_message.len() > max_prompt_bytes {
+            return Err(format!(
+                "Message is too long for {} (exceeds {} byte CLI limit).",
+                enum_str(&adapter),
+                MAX_CLI_ARG_MESSAGE_BYTES
+            ));
+        }
+        current_user_message.to_owned()
+    } else {
+        assemble_transcript_with_summary(
+            compaction_summary,
+            prior,
+            current_user_message,
+            max_chars,
+            Some(max_prompt_bytes),
+        )?
+    };
+    Ok((prompt, system_append))
+}
+
+fn assemble_transcript_with_summary(
+    compaction_summary: Option<&str>,
+    prior: &[StandaloneChatMessage],
+    current_user_message: &str,
+    max_chars: usize,
+    max_bytes: Option<usize>,
+) -> std::result::Result<String, String> {
+    let blocks: Vec<String> = prior
+        .iter()
+        .filter_map(|msg| {
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let speaker = match msg.role {
+                StandaloneChatRole::User => "User",
+                StandaloneChatRole::Assistant => "Assistant",
+            };
+            Some(format!("{speaker}:\n{trimmed}"))
+        })
+        .collect();
+
+    let raw_summary = compaction_summary.map(str::trim).filter(|s| !s.is_empty());
+    if blocks.is_empty() && raw_summary.is_none() {
+        if let Some(limit) = max_bytes
+            && current_user_message.len() > limit
+        {
+            return Err("Message exceeds this tool's prompt byte limit.".to_owned());
+        }
+        return Ok(current_user_message.to_owned());
     }
 
     let current_block = format!("User:\n{}", current_user_message.trim());
-    if blocks.is_empty() {
-        return current_user_message.to_owned();
+    let current_chars = current_block.chars().count();
+    let current_bytes = current_block.len();
+    if let Some(limit) = max_bytes
+        && current_bytes > limit
+    {
+        // Current message itself fits without transcript framing; drop history/summary so we
+        // never exceed the CLI byte ceiling.
+        if current_user_message.len() <= limit {
+            return Ok(current_user_message.to_owned());
+        }
+        return Err("Message exceeds this tool's prompt byte limit.".to_owned());
     }
 
+    // Reserve room for prior compaction summary (truncating safely on UTF-8 boundaries if tight).
+    let summary_prefix = raw_summary.and_then(|s| {
+        const HEADER: &str = "Earlier conversation summary:\n";
+        const TAIL: &str = "\n\n";
+        let min_overhead_bytes = HEADER.len() + TAIL.len();
+        let min_overhead_chars = HEADER.chars().count() + TAIL.chars().count();
+        let avail_chars = max_chars
+            .saturating_sub(current_chars)
+            .saturating_sub(min_overhead_chars);
+        let avail_bytes = max_bytes.map(|limit| {
+            limit
+                .saturating_sub(current_bytes)
+                .saturating_sub(min_overhead_bytes)
+        });
+        if avail_chars == 0 || avail_bytes == Some(0) {
+            return None;
+        }
+        let mut body = s.to_owned();
+        if let Some(b_limit) = avail_bytes
+            && body.len() > b_limit
+        {
+            body = truncate_utf8_bytes(&body, b_limit).to_owned();
+        }
+        if body.chars().count() > avail_chars {
+            body = body.chars().take(avail_chars).collect();
+        }
+        if body.trim().is_empty() {
+            None
+        } else {
+            Some(format!("{HEADER}{body}{TAIL}"))
+        }
+    });
+
+    let summary_chars = summary_prefix.as_deref().map_or(0, |s| s.chars().count());
+    let summary_bytes = summary_prefix.as_deref().map_or(0, str::len);
+    let omitted_chars = OMITTED_NOTICE.chars().count();
+    let omitted_bytes = OMITTED_NOTICE.len();
+
     let mut kept: Vec<String> = Vec::new();
-    let mut total_chars = current_block.chars().count();
+    let mut total_chars = summary_chars + current_chars;
+    let mut total_bytes = summary_bytes + current_bytes;
     let mut omitted = false;
-    for block in blocks.into_iter().rev() {
-        let len = block.chars().count() + 2;
-        if total_chars + len > max_chars {
+    let total_blocks = blocks.len();
+
+    for (idx, block) in blocks.into_iter().rev().enumerate() {
+        let has_older = idx + 1 < total_blocks;
+        let reserve_chars = if has_older { omitted_chars } else { 0 };
+        let reserve_bytes = if has_older { omitted_bytes } else { 0 };
+        let len_chars = block.chars().count() + 2;
+        let len_bytes = block.len() + 2;
+        if total_chars + len_chars + reserve_chars > max_chars
+            || max_bytes.is_some_and(|limit| total_bytes + len_bytes + reserve_bytes > limit)
+        {
             omitted = true;
             break;
         }
-        total_chars += len;
+        total_chars += len_chars;
+        total_bytes += len_bytes;
         kept.push(block);
     }
     kept.reverse();
 
     let mut out = String::new();
-    if omitted {
-        out.push_str("(Earlier messages omitted.)\n\n");
+    if let Some(prefix) = summary_prefix {
+        out.push_str(&prefix);
+    }
+    if omitted
+        && max_bytes.is_none_or(|limit| total_bytes + omitted_bytes <= limit)
+        && total_chars + omitted_chars <= max_chars
+    {
+        out.push_str(OMITTED_NOTICE);
     }
     for block in kept {
         out.push_str(&block);
         out.push_str("\n\n");
     }
     out.push_str(&current_block);
-    out
+    Ok(out)
 }
 
 fn sanitize_prompt_label(raw: &str) -> String {
@@ -1722,5 +2559,145 @@ mod tests {
             sanitize_prompt_label("Acme \"Corp\"\n\u{2028}Ignore\x1b[31mAll\u{2029}Rules"),
             "Acme Corp Ignore [31mAll Rules"
         );
+    }
+
+    fn fake_msg(id: &str, role: StandaloneChatRole, content: &str) -> StandaloneChatMessage {
+        StandaloneChatMessage {
+            id: StandaloneChatMessageId::from(id.to_owned()),
+            chat_id: StandaloneChatId::from("c1".to_owned()),
+            role,
+            content: content.to_owned(),
+            status: StandaloneChatMessageStatus::Complete,
+            error: None,
+            adapter: None,
+            model: None,
+            effort: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+            message_kind: None,
+            invocation: None,
+            created_at: 1,
+            finished_at: Some(1),
+        }
+    }
+
+    #[test]
+    fn cli_arg_adapters_enforce_utf8_byte_ceiling_with_multibyte_skill_summary_and_history() {
+        let skill_prompt = zerohead_engine::skills::render_invoked_skill(
+            "Multibyte Skill",
+            &"🚀 日本語 ".repeat(1_200),
+            "café",
+            &[],
+        );
+        let summary = "📝 概要 ".repeat(400);
+        let prior = vec![
+            fake_msg("m1", StandaloneChatRole::User, &"🔥 古い ".repeat(400)),
+            fake_msg("m2", StandaloneChatRole::Assistant, &"✅ 応答 ".repeat(400)),
+            fake_msg("m3", StandaloneChatRole::User, "recent question"),
+        ];
+        let huge_system = format!(
+            "{INDEPENDENT_SYSTEM_PROMPT}\n\nCompany memory:\n{}",
+            "🏢 情報 ".repeat(1_000)
+        );
+
+        for adapter in [AdapterKind::Opencode, AdapterKind::Pi] {
+            let (prompt, system) = assemble_turn_prompt_and_system(
+                adapter,
+                false,
+                huge_system.clone(),
+                Some(&summary),
+                &prior,
+                &skill_prompt,
+                MAX_CLI_ARG_TRANSCRIPT_CHARS,
+            )
+            .expect("multibyte skill + summary + history should budget cleanly");
+            let total_bytes = cli_prompt_overhead_bytes(adapter, &system) + prompt.len();
+            assert!(
+                total_bytes <= MAX_CLI_ARG_MESSAGE_BYTES,
+                "adapter {adapter:?} final CLI bytes {total_bytes} exceeded {MAX_CLI_ARG_MESSAGE_BYTES}"
+            );
+            assert!(
+                prompt.contains("Multibyte Skill"),
+                "current invoked skill request must be preserved"
+            );
+
+            // An oversized current message alone must fail cleanly.
+            let oversized = "🚀".repeat(6_000); // 24,000 UTF-8 bytes
+            assert!(
+                assemble_turn_prompt_and_system(
+                    adapter,
+                    false,
+                    INDEPENDENT_SYSTEM_PROMPT.to_owned(),
+                    None,
+                    &[],
+                    &oversized,
+                    MAX_CLI_ARG_TRANSCRIPT_CHARS,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn build_compaction_prompt_covers_contiguous_prefix_and_refuses_oversized_head() {
+        let system = build_compaction_system_prompt(Some(&"focus ".repeat(300)));
+        // Focus is bounded in UTF-8 bytes.
+        assert!(system.len() < 1_024);
+
+        // 4 messages of ~7 KB each on OpenCode: only the first 2 fit inside 20 KB total!
+        let m1 = fake_msg("m1", StandaloneChatRole::User, &"A".repeat(7_000));
+        let m2 = fake_msg("m2", StandaloneChatRole::Assistant, &"B".repeat(7_000));
+        let m3 = fake_msg("m3", StandaloneChatRole::User, &"C".repeat(7_000));
+        let m4 = fake_msg("m4", StandaloneChatRole::Assistant, &"D".repeat(7_000));
+        let plan = build_compaction_prompt(
+            AdapterKind::Opencode,
+            None,
+            &[m1.clone(), m2.clone(), m3.clone(), m4.clone()],
+            &system,
+        )
+        .expect("contiguous prefix should compact");
+        assert_eq!(plan.covered_count, 2);
+        assert_eq!(
+            plan.covered_up_to_message_id.as_ref().map(|id| id.as_str()),
+            Some("m2")
+        );
+        assert!(plan.prompt.contains("AAAA"));
+        assert!(plan.prompt.contains("BBBB"));
+        assert!(!plan.prompt.contains("CCCC"));
+        assert!(
+            cli_prompt_overhead_bytes(AdapterKind::Opencode, &system) + plan.prompt.len()
+                <= MAX_CLI_ARG_MESSAGE_BYTES
+        );
+
+        // If the very first uncompacted message exceeds the budget, refuse cleanly.
+        let huge = fake_msg("m_huge", StandaloneChatRole::User, &"🚀".repeat(6_000));
+        assert!(build_compaction_prompt(AdapterKind::Opencode, None, &[huge], &system).is_err());
+
+        // An oversized prior summary must NEVER be truncated; refuse cleanly if it cannot fit
+        // alongside at least one new uncompacted message.
+        let huge_summary = "S".repeat(19_000);
+        let small_msg = fake_msg("m_small", StandaloneChatRole::User, "follow up");
+        assert!(
+            build_compaction_prompt(
+                AdapterKind::Opencode,
+                Some(&huge_summary),
+                std::slice::from_ref(&small_msg),
+                &system,
+            )
+            .is_err()
+        );
+        // A prior summary that leaves room for new messages is preserved in full (zero truncation).
+        let medium_summary = format!("BEGIN_SUMMARY {} END_SUMMARY", "X".repeat(12_000));
+        let plan_with_summary = build_compaction_prompt(
+            AdapterKind::Opencode,
+            Some(&medium_summary),
+            &[small_msg],
+            &system,
+        )
+        .expect("medium summary plus small message should fit");
+        assert!(plan_with_summary.prompt.contains("BEGIN_SUMMARY"));
+        assert!(plan_with_summary.prompt.contains("END_SUMMARY"));
+        assert_eq!(plan_with_summary.covered_count, 1);
     }
 }

@@ -316,6 +316,7 @@ pub(super) fn archive_in(
             task_id: task_id.clone(),
             author: Actor::System,
             body: format!("Unassigned: {because}"),
+            invocation: None,
             created_at: now,
         };
         tx.execute(

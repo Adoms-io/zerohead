@@ -12,7 +12,7 @@ use zerohead_core::{
 };
 use zerohead_engine::memory::{MemoryScope, TeamMemory};
 use zerohead_engine::skills::{
-    applies_to_agent, scan_external_folder, scan_registered_folder, slugify,
+    applies_to_agent, render_invoked_skill, scan_external_folder, scan_registered_folder, slugify,
 };
 use zerohead_memory::{
     ParsedSkill, SkillMeta, is_personal_skill_path, is_reserved_bridge_command,
@@ -21,9 +21,11 @@ use zerohead_memory::{
 use zerohead_runner::commands::tty_only;
 
 use crate::AppState;
+use crate::composio::blocking;
 use crate::personal_skills::with_repo;
-use crate::rpc::Outcome;
+use crate::rpc::{self, Outcome};
 use crate::skills::connector_statuses;
+use crate::standalone_chat::CompactionOutcome;
 
 struct Context {
     surface: SlashSurface,
@@ -164,7 +166,9 @@ impl Context {
         );
         entry.qualified_name = format!("{ns}:{}", meta.slash);
         entry.label = line(&meta.name);
-        entry.description = line(if meta.description.is_empty() {
+        entry.description = line(if self.surface == SlashSurface::Bridge {
+            &meta.description
+        } else if meta.description.is_empty() {
             &meta.when_to_use
         } else {
             &meta.description
@@ -216,7 +220,12 @@ impl Context {
                     MemoryScope::Company => SkillScope::Company,
                 };
                 if let Some(entry) = self.skill(&meta, kind, None, &connectors) {
-                    out.push(Candidate::new(entry));
+                    let explicit_description =
+                        (!meta.description.is_empty()).then(|| line(&meta.description));
+                    out.push(Candidate {
+                        explicit_description,
+                        ..Candidate::new(entry)
+                    });
                 }
             }
         }
@@ -228,7 +237,12 @@ impl Context {
                         && let Some(entry) =
                             self.skill(&meta, SkillScope::Personal, None, &connectors)
                     {
-                        out.push(Candidate::new(entry));
+                        let explicit_description =
+                            (!meta.description.is_empty()).then(|| line(&meta.description));
+                        out.push(Candidate {
+                            explicit_description,
+                            ..Candidate::new(entry)
+                        });
                     }
                 }
             }
@@ -271,12 +285,15 @@ impl Context {
             for file in files {
                 if let Some(entry) = self.skill(&file.parsed.meta, scope, Some(&source), connectors)
                 {
+                    let explicit_description = (!file.parsed.meta.description.is_empty())
+                        .then(|| line(&file.parsed.meta.description));
                     // Keep the exact bytes whose frontmatter was authorized, only for the requested alias.
                     let linked = wanted
                         .filter(|name| name.split(':').any(|part| part == entry.name))
                         .map(|_| Box::new(file.parsed));
                     out.push(Candidate {
                         linked,
+                        explicit_description,
                         ..Candidate::new(entry)
                     });
                 }
@@ -295,7 +312,11 @@ impl Context {
             && let Some(ns) = namespace(adapter)
         {
             for cmd in state.harnesses.cached_commands(adapter)?.commands {
-                if self.surface == SlashSurface::Chat && !cmd.chat_safe {
+                if self.surface == SlashSurface::Chat {
+                    if !cmd.chat_safe {
+                        continue;
+                    }
+                } else if cmd.execution_mode == SlashExecutionMode::NativePassthrough {
                     continue;
                 }
                 let mut entry = basic(&cmd.name, SlashKind::HarnessCommand, cmd.execution_mode);
@@ -350,6 +371,7 @@ struct Candidate {
     entry: SlashEntry,
     linked: Option<Box<ParsedSkill>>,
     harness_source: Option<HarnessCommandSource>,
+    explicit_description: Option<String>,
 }
 impl Candidate {
     fn new(entry: SlashEntry) -> Self {
@@ -357,6 +379,7 @@ impl Candidate {
             entry,
             linked: None,
             harness_source: None,
+            explicit_description: None,
         }
     }
 
@@ -371,7 +394,11 @@ impl Candidate {
                 c.name == self.entry.name
                     && c.execution_mode == self.entry.execution_mode
                     && Some(c.source) == self.harness_source
-                    && (surface != SlashSurface::Chat || c.chat_safe)
+                    && if surface == SlashSurface::Chat {
+                        c.chat_safe
+                    } else {
+                        c.execution_mode != SlashExecutionMode::NativePassthrough
+                    }
             })
             .ok_or_else(|| RpcError::conflict("Command unavailable. Refresh the command list."))
     }
@@ -470,25 +497,6 @@ pub(crate) fn catalog(state: &AppState, p: SlashCatalogParams) -> Outcome<SlashC
     })
 }
 
-fn expand(label: &str, body: &str, args: &str, defs: &[zerohead_memory::SkillArgument]) -> String {
-    const LIMIT: usize = 16 * 1024;
-    const MARKER: &str = "\n[Skill truncated at 16 KiB]";
-    let mut text =
-        zerohead_memory::skills::substitute_skill_arguments_until(body, args, defs, LIMIT);
-    if text.len() > LIMIT {
-        let mut end = LIMIT - MARKER.len();
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-        text.push_str(MARKER);
-    }
-    format!(
-        "{}\n\n## Invoked skill: {label}\n\n{text}\n\n## End of invoked skill",
-        zerohead_engine::SKILLS_NOTICE
-    )
-}
-
 fn literal(input: String) -> SlashExecuteResult {
     SlashExecuteResult {
         outcome: SlashOutcome::DispatchReady {
@@ -498,11 +506,165 @@ fn literal(input: String) -> SlashExecuteResult {
     }
 }
 
-pub(crate) fn execute(
+/// Runtime chat configuration captured during slash resolution so turn reservation can reject
+/// concurrent `/company`, `/harness`, `/model`, or `/effort` updates atomically.
+#[derive(Debug, Clone)]
+pub(crate) struct ChatConfigSnapshot {
+    pub adapter: AdapterKind,
+    pub model: Option<String>,
+    pub effort: Option<zerohead_core::EffortLevel>,
+    pub company_id: Option<CompanyId>,
+}
+
+enum ExecuteStep {
+    Ready {
+        result: SlashExecuteResult,
+        chat_snapshot: Option<ChatConfigSnapshot>,
+    },
+    CompactChat {
+        chat_id: zerohead_core::StandaloneChatId,
+        focus: Option<String>,
+        invocation: SlashInvocation,
+    },
+}
+
+/// Resolution returned to `standalone_chat` so `send` and `create` can run `/compact` directly
+/// and return the actual `(user_message, assistant_message)` pair while binding turn reservation
+/// to the exact chat config used during slash resolution.
+pub(crate) enum ChatSlashResolution {
+    Ready {
+        result: SlashExecuteResult,
+        chat_snapshot: Option<ChatConfigSnapshot>,
+    },
+    CompactChat {
+        chat_id: zerohead_core::StandaloneChatId,
+        focus: Option<String>,
+        invocation: SlashInvocation,
+    },
+}
+
+/// Resolves a leading `/` Standalone Chat input without collapsing `/compact` into a single notice.
+pub(crate) async fn resolve_chat_input(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+) -> Outcome<ChatSlashResolution> {
+    let state_for_sync = state.clone();
+    match blocking(move || execute_inner(&state_for_sync, p, remote, true)).await? {
+        ExecuteStep::Ready {
+            result,
+            chat_snapshot,
+        } => Ok(ChatSlashResolution::Ready {
+            result,
+            chat_snapshot,
+        }),
+        ExecuteStep::CompactChat {
+            chat_id,
+            focus,
+            invocation,
+        } => Ok(ChatSlashResolution::CompactChat {
+            chat_id,
+            focus,
+            invocation,
+        }),
+    }
+}
+
+/// Async WebSocket entry point for `slash.execute` (supports spawning `/compact`).
+pub(crate) async fn dispatch(
+    state: &AppState,
+    raw: serde_json::Value,
+    remote: bool,
+) -> Outcome<serde_json::Value> {
+    let p: SlashExecuteParams = rpc::params(raw)?;
+    rpc::result(execute(state, p, remote).await?)
+}
+
+/// Async slash execution supporting both synchronous control commands and `/compact`.
+pub(crate) async fn execute(
     state: &AppState,
     p: SlashExecuteParams,
     remote: bool,
 ) -> Outcome<SlashExecuteResult> {
+    let state_for_sync = state.clone();
+    match blocking(move || execute_inner(&state_for_sync, p, remote, true)).await? {
+        ExecuteStep::Ready { result, .. } => Ok(result),
+        ExecuteStep::CompactChat {
+            chat_id,
+            focus,
+            invocation,
+        } => {
+            let outcome =
+                match crate::standalone_chat::start_compaction(state, chat_id, focus, invocation)
+                    .await?
+                {
+                    CompactionOutcome::Empty { summary, message } => SlashOutcome::ControlNotice {
+                        notice: message.content.clone(),
+                        updated_chat: Some(Box::new(summary)),
+                        message: Some(message),
+                        created_thread_id: None,
+                    },
+                    CompactionOutcome::Started {
+                        summary,
+                        assistant_message,
+                        compacted_count,
+                        ..
+                    } => {
+                        let noun = if compacted_count == 1 {
+                            "message"
+                        } else {
+                            "messages"
+                        };
+                        SlashOutcome::ControlNotice {
+                            notice: format!("Compacting {compacted_count} earlier {noun}…"),
+                            updated_chat: Some(Box::new(summary)),
+                            message: Some(assistant_message),
+                            created_thread_id: None,
+                        }
+                    }
+                };
+            Ok(SlashExecuteResult { outcome })
+        }
+    }
+}
+
+/// Synchronous slash execution for `rpc::dispatch`, tasks/assistants handlers, and Chat Bridge.
+pub(crate) fn execute_sync(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+) -> Outcome<SlashExecuteResult> {
+    match execute_inner(state, p, remote, true)? {
+        ExecuteStep::Ready { result, .. } => Ok(result),
+        ExecuteStep::CompactChat { .. } => Err(RpcError::invalid(
+            "Use WebSocket slash.execute or standalone_chat.send to compact a chat.",
+        )
+        .into()),
+    }
+}
+
+/// Creation-safe synchronous slash resolution (`tasks.create`, `assistants.create_thread`):
+/// rejects control-plane commands before any side effect can execute.
+pub(crate) fn execute_sync_for_creation(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+) -> Outcome<SlashExecuteResult> {
+    match execute_inner(state, p, remote, false)? {
+        ExecuteStep::Ready { result, .. } => Ok(result),
+        ExecuteStep::CompactChat { .. } => Err(RpcError::invalid(
+            "Use slash.execute or an existing thread or task to run control commands.",
+        )
+        .into()),
+    }
+}
+
+fn execute_inner(
+    state: &AppState,
+    p: SlashExecuteParams,
+    remote: bool,
+    allow_controls: bool,
+) -> Outcome<ExecuteStep> {
     let ctx = Context::load(
         state,
         SlashCatalogParams {
@@ -514,15 +676,27 @@ pub(crate) fn execute(
         },
         p.task_id.as_ref(),
     )?;
+    let chat_snapshot = ctx.chat.as_ref().map(|c| ChatConfigSnapshot {
+        adapter: c.adapter,
+        model: c.model.clone(),
+        effort: c.effort,
+        company_id: c.company_id.clone(),
+    });
     let Some(rest) = p.input.strip_prefix('/') else {
-        return Ok(literal(p.input));
+        return Ok(ExecuteStep::Ready {
+            result: literal(p.input),
+            chat_snapshot,
+        });
     };
     let (name, args) = rest
         .split_once(char::is_whitespace)
         .map(|(n, a)| (n, a.trim()))
         .unwrap_or((rest, ""));
     if name.is_empty() || name.contains('/') {
-        return Ok(literal(p.input));
+        return Ok(ExecuteStep::Ready {
+            result: literal(p.input),
+            chat_snapshot,
+        });
     }
     let mut candidate = if reserved(name, p.surface) {
         let control = controls::entries(p.surface)
@@ -537,16 +711,26 @@ pub(crate) fn execute(
         });
         let Some(c) = found else {
             let blocked = match ctx.adapter {
-                Some(adapter)
-                    if p.surface == SlashSurface::Chat && namespace(adapter).is_some() =>
-                {
-                    state
+                Some(adapter) if namespace(adapter).is_some() => match p.surface {
+                    SlashSurface::Chat => state
                         .harnesses
                         .cached_commands(adapter)?
                         .commands
                         .iter()
-                        .any(|c| c.name == name && !c.chat_safe)
-                }
+                        .any(|c| c.name == name && !c.chat_safe),
+                    SlashSurface::Bridge => false,
+                    SlashSurface::Tasks | SlashSurface::Assistants | SlashSurface::HomeDock => {
+                        state
+                            .harnesses
+                            .cached_commands(adapter)?
+                            .commands
+                            .iter()
+                            .any(|c| {
+                                c.name == name
+                                    && c.execution_mode == SlashExecutionMode::NativePassthrough
+                            })
+                    }
+                },
                 _ => false,
             };
             if name.split_once(':').is_some_and(|(ns, _)| {
@@ -569,7 +753,10 @@ pub(crate) fn execute(
             {
                 return Err(RpcError::invalid("Command unavailable in this context.").into());
             }
-            return Ok(literal(p.input));
+            return Ok(ExecuteStep::Ready {
+                result: literal(p.input),
+                chat_snapshot,
+            });
         };
         c
     };
@@ -582,21 +769,47 @@ pub(crate) fn execute(
         execution_mode: e.execution_mode,
         command: format!("/{name}"),
         label: e.label.clone(),
+        surface: Some(p.surface),
         args: (!args.is_empty()).then(|| args.to_owned()),
         skill_path: e.skill_path.clone(),
         skill_scope: e.skill_scope,
+        scope_agent_id: (e.skill_scope == Some(SkillScope::Agent))
+            .then(|| ctx.agent.as_ref().map(|a| a.id.clone()))
+            .flatten(),
         harness: e.harness,
     };
     let preview = match e.kind {
         SlashKind::ModelCommand | SlashKind::SessionCommand => {
-            if let Some(outcome) = controls::resolve(state, &ctx, &p, name, args, remote)? {
-                return Ok(SlashExecuteResult { outcome });
+            if !allow_controls {
+                return Err(RpcError::invalid(
+                    "Use slash.execute or an existing thread or task to run control commands.",
+                )
+                .into());
             }
-            None
+            match controls::resolve(state, &ctx, &p, name, args, remote, &invocation)? {
+                controls::ControlStep::Done(outcome) => {
+                    return Ok(ExecuteStep::Ready {
+                        result: SlashExecuteResult { outcome },
+                        chat_snapshot,
+                    });
+                }
+                controls::ControlStep::CompactChat {
+                    chat_id,
+                    focus,
+                    invocation,
+                } => {
+                    return Ok(ExecuteStep::CompactChat {
+                        chat_id,
+                        focus,
+                        invocation,
+                    });
+                }
+                controls::ControlStep::DispatchReady => None,
+            }
         }
         SlashKind::Skill => {
             let parsed = ctx.load_skill(state, &mut candidate)?;
-            Some(expand(
+            Some(render_invoked_skill(
                 &invocation.label,
                 &parsed.body,
                 args,
@@ -617,14 +830,16 @@ pub(crate) fn execute(
                         .flatten()
                         .map(|(_, body)| body)
                         .unwrap_or(&raw);
-                    expand(&e.label, body, args, &[])
+                    render_invoked_skill(&e.label, body, args, &[])
                 }
-                HarnessCommandSource::Builtin if adapter == AdapterKind::Codex => expand(
-                    &e.label,
-                    "Review the changes for bugs, regressions, and missing tests. Report findings with file and line references.",
-                    args,
-                    &[],
-                ),
+                HarnessCommandSource::Builtin if adapter == AdapterKind::Codex => {
+                    render_invoked_skill(
+                        &e.label,
+                        zerohead_engine::skills::CODEX_REVIEW_PROMPT,
+                        args,
+                        &[],
+                    )
+                }
                 _ => format!(
                     "/{}{}{}",
                     e.name,
@@ -634,11 +849,14 @@ pub(crate) fn execute(
             })
         }
     };
-    Ok(SlashExecuteResult {
-        outcome: SlashOutcome::DispatchReady {
-            invocation: Some(invocation),
-            expanded_prompt_preview: preview,
+    Ok(ExecuteStep::Ready {
+        result: SlashExecuteResult {
+            outcome: SlashOutcome::DispatchReady {
+                invocation: Some(invocation),
+                expanded_prompt_preview: preview,
+            },
         },
+        chat_snapshot,
     })
 }
 

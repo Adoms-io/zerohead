@@ -33,14 +33,14 @@ pub use chat::{
 };
 pub use company::{
     AgentNoticeParams, ApprovalRequest, Archived, BudgetPosition, CompanyDb, CompanyLibraryRow,
-    ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, ExternalRequest, HireDecision,
-    MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent, NewCompanyAttachment,
-    NewComposioConnector, NewConnector, NewConnectorCall, NewCost, NewEstimate, NewRoutine,
-    NewRunFeedback, NewSkillSource, NewTask, OwnerFlagOutcome, OwnerUpload, RecordedProcess,
-    RecordedRuntime, ReportReplyPropagation, ReportUpOutcome, RoutineFire, RoutineFired,
-    RoutinePatch, RunAttachmentUsage, RunFilter, RunFinish, RunTargetInfo, StoredAttachment,
-    StoredConnector, TaskFilter, TaskPatch, TaskUpdateOutcome, TeamsChanged, UpsertTaskWorktree,
-    normalize_agent_projects,
+    ComposioConnectorPatch, ConnectorPatch, Decided, Deleted, EntityCostTotals, ExternalRequest,
+    HireDecision, MAX_FEEDBACK_NOTE_CHARS, MAX_OPEN_SKILL_PROPOSALS_PER_AGENT, NewAgent,
+    NewCompanyAttachment, NewComposioConnector, NewConnector, NewConnectorCall, NewCost,
+    NewEstimate, NewRoutine, NewRunFeedback, NewSkillSource, NewTask, OwnerFlagOutcome,
+    OwnerUpload, RecordedProcess, RecordedRuntime, ReportReplyPropagation, ReportUpOutcome,
+    RoutineFire, RoutineFired, RoutinePatch, RunAttachmentUsage, RunFilter, RunFinish,
+    RunTargetInfo, StoredAttachment, StoredConnector, TaskFilter, TaskPatch, TaskUpdateOutcome,
+    TeamsChanged, UpsertTaskWorktree, normalize_agent_projects,
 };
 pub use company::{
     IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
@@ -54,8 +54,9 @@ pub use openrouter::StoredOpenRouterConfig;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
 pub use secret::new_token;
 pub use standalone_chat::{
-    ExpectedStandaloneChatConfig, NewStandaloneChat, StandaloneChatFinish, StandaloneChatPatch,
-    StoredStandaloneChat, derive_standalone_chat_title,
+    ExpectedStandaloneChatCompaction, ExpectedStandaloneChatConfig, NewStandaloneChat,
+    StandaloneChatCost, StandaloneChatFinish, StandaloneChatPatch, StoredStandaloneChat,
+    derive_standalone_chat_title,
 };
 pub use update::{
     HelperOutcome, UpdateCheck, UpdateMode, UpdatePhase, UpdateState, copy_data, data_copy_dir,

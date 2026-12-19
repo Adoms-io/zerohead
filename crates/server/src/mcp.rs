@@ -3401,6 +3401,8 @@ impl Caller<'_> {
             model_override: args.model_override,
             effort_override: args.effort_override,
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         };
         let engine = &self.state.engine;
         let task = engine

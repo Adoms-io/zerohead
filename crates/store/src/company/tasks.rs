@@ -8,9 +8,9 @@ use rusqlite::{
 };
 use serde_json::json;
 use zerohead_core::{
-    ActivityId, Actor, AgentId, Attachment, CommentId, ProjectId, Run, RunId, Task, TaskComment,
-    TaskId, TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId, WakeReason, WakeupId,
-    WorkspaceMode, enum_str, now_ms, parse_enum,
+    ActivityId, Actor, AgentId, Attachment, CommentId, ProjectId, Run, RunId, SlashInvocation,
+    Task, TaskComment, TaskId, TaskKind, TaskPriority, TaskStatus, TaskWorktree, TeamId,
+    WakeReason, WakeupId, WorkspaceMode, enum_str, now_ms, parse_enum,
 };
 
 use super::attachments::insert_owner_uploads;
@@ -49,6 +49,10 @@ pub struct NewTask {
     /// Who set the overrides; `None` when the task carries none. Filled in by the engine at
     /// creation when either override is set.
     pub model_override_set_by: Option<Actor>,
+    /// Skill path explicitly invoked when creating this task (API level 56).
+    pub invoked_skill_path: Option<String>,
+    /// Compact metadata for a `/` slash invocation on this task (API level 56).
+    pub invocation: Option<SlashInvocation>,
 }
 
 /// Changes to a task. `None` leaves a field alone; for the fields that can be cleared,
@@ -166,13 +170,15 @@ impl CompanyDb {
         } else {
             None
         };
+        let invocation_json = serialize_invocation(new.invocation.as_ref())?;
         tx.execute(
             "INSERT INTO tasks (id, number, title, description, status, kind, priority,
                  project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
                  assignee_team_id, asked_agent_id, last_message_at, workspace_mode,
-                 model_override, effort_override, model_override_set_by)
+                 model_override, effort_override, model_override_set_by,
+                 invoked_skill_path, invocation_json)
              VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14, ?15, ?16, ?17)",
+                 ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 id.as_str(),
                 new.title,
@@ -191,6 +197,8 @@ impl CompanyDb {
                 new.model_override,
                 new.effort_override,
                 set_by.as_ref().map(Actor::to_string),
+                new.invoked_skill_path,
+                invocation_json,
             ],
         )?;
         set_blockers(&tx, &id, &new.blocked_by, now)?;
@@ -624,6 +632,7 @@ impl CompanyDb {
             task_id: task_id.clone(),
             author: Actor::System,
             body: AUTO_DONE_NOTE.to_owned(),
+            invocation: None,
             created_at: now,
         };
         tx.execute(
@@ -658,7 +667,9 @@ impl CompanyDb {
         actor: &Actor,
         body: &str,
     ) -> Result<TaskComment> {
-        Ok(self.add_comment_bundle(task_id, actor, body, None, &[])?.0)
+        Ok(self
+            .add_comment_bundle(task_id, actor, body, None, &[], None)?
+            .0)
     }
 
     /// Like [`Self::add_comment_with_side_effects`], also returning any propagated reply to an
@@ -670,7 +681,8 @@ impl CompanyDb {
         body: &str,
         tool_run: Option<&RunId>,
     ) -> Result<(TaskComment, Option<super::ReportReplyPropagation>)> {
-        let (comment, reply, _) = self.add_comment_bundle(task_id, actor, body, tool_run, &[])?;
+        let (comment, reply, _) =
+            self.add_comment_bundle(task_id, actor, body, tool_run, &[], None)?;
         Ok((comment, reply))
     }
 
@@ -682,7 +694,7 @@ impl CompanyDb {
         run_id: &RunId,
     ) -> Result<TaskComment> {
         Ok(self
-            .add_comment_bundle(task_id, actor, body, Some(run_id), &[])?
+            .add_comment_bundle(task_id, actor, body, Some(run_id), &[], None)?
             .0)
     }
 
@@ -693,7 +705,18 @@ impl CompanyDb {
         body: &str,
         uploads: &[OwnerUpload],
     ) -> Result<CommentBundle> {
-        self.add_comment_bundle(task_id, actor, body, None, uploads)
+        self.add_comment_bundle(task_id, actor, body, None, uploads, None)
+    }
+
+    pub fn add_comment_with_uploads_and_invocation(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+        uploads: &[OwnerUpload],
+        invocation: Option<&SlashInvocation>,
+    ) -> Result<CommentBundle> {
+        self.add_comment_bundle(task_id, actor, body, None, uploads, invocation)
     }
 
     fn add_comment_bundle(
@@ -703,7 +726,9 @@ impl CompanyDb {
         body: &str,
         tool_run: Option<&RunId>,
         uploads: &[OwnerUpload],
+        invocation: Option<&SlashInvocation>,
     ) -> Result<CommentBundle> {
+        let invocation_json = serialize_invocation(invocation)?;
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = get_task(&tx, task_id)?;
@@ -712,11 +737,20 @@ impl CompanyDb {
             task_id: task_id.clone(),
             author: actor.clone(),
             body: body.to_owned(),
+            invocation: invocation.cloned(),
             created_at: now_ms(),
         };
         tx.execute(
-            "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![comment.id.as_str(), task_id.as_str(), actor.to_string(), body, comment.created_at],
+            "INSERT INTO task_comments (id, task_id, author, body, created_at, invocation_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                comment.id.as_str(),
+                task_id.as_str(),
+                actor.to_string(),
+                body,
+                comment.created_at,
+                invocation_json,
+            ],
         )?;
         let attachments = insert_owner_uploads(&tx, uploads, task_id, Some(&comment.id))?;
         if task.kind == TaskKind::Chat {
@@ -794,6 +828,7 @@ impl CompanyDb {
             task_id: task_id.clone(),
             author: author.clone(),
             body: body.to_owned(),
+            invocation: None,
             created_at: now_ms(),
         };
         self.conn().execute(
@@ -813,8 +848,10 @@ impl CompanyDb {
     /// A task's comments, oldest first.
     pub fn list_comments(&self, task_id: &TaskId) -> Result<Vec<TaskComment>> {
         let conn = self.conn();
-        let mut statement =
-            conn.prepare("SELECT * FROM task_comments WHERE task_id = ?1 ORDER BY id")?;
+        let mut statement = conn.prepare(
+            "SELECT id, task_id, author, body, created_at, invocation_json
+             FROM task_comments WHERE task_id = ?1 ORDER BY id",
+        )?;
         let comments = statement.query_map([task_id.as_str()], comment_from_row)?;
         Ok(comments.collect::<rusqlite::Result<_>>()?)
     }
@@ -894,13 +931,15 @@ fn insert_task_bundle_with_uploads(
     } else {
         None
     };
+    let invocation_json = serialize_invocation(new.invocation.as_ref())?;
     tx.execute(
         "INSERT INTO tasks (id, number, title, description, status, kind, priority,
              project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at,
              assignee_team_id, asked_agent_id, last_message_at, workspace_mode,
-             model_override, effort_override, model_override_set_by)
+             model_override, effort_override, model_override_set_by,
+             invoked_skill_path, invocation_json)
          VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14, ?15, ?16, ?17)",
+             ?7, ?8, ?9, ?10, ?11, ?11, ?12, ?13, ?11, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             id.as_str(),
             new.title,
@@ -919,6 +958,8 @@ fn insert_task_bundle_with_uploads(
             new.model_override,
             new.effort_override,
             set_by.as_ref().map(Actor::to_string),
+            new.invoked_skill_path,
+            invocation_json,
         ],
     )?;
     set_blockers(tx, &id, &new.blocked_by, now)?;
@@ -1244,9 +1285,15 @@ pub(super) fn get_task(conn: &Connection, id: &TaskId) -> Result<Task> {
         .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
 }
 
-/// Runs `SELECT * FROM tasks <tail>` and fills in each task's blockers.
+const TASK_COLUMNS: &str = "id, number, title, description, status, kind, priority, project_id, \
+    assignee_agent_id, assignee_team_id, asked_agent_id, parent_task_id, created_by, \
+    checkout_run_id, status_version, last_message_at, promoted_from_task_id, workspace_mode, \
+    model_override, effort_override, model_override_set_by, invoked_skill_path, invocation_json, \
+    created_at, updated_at";
+
+/// Runs `SELECT <explicit columns> FROM tasks <tail>` and fills in each task's blockers.
 fn select_tasks(conn: &Connection, tail: &str, params: &[&dyn ToSql]) -> Result<Vec<Task>> {
-    let mut statement = conn.prepare(&format!("SELECT * FROM tasks {tail}"))?;
+    let mut statement = conn.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks {tail}"))?;
     let mut tasks = statement
         .query_map(params, task_from_row)?
         .collect::<rusqlite::Result<Vec<Task>>>()?;
@@ -1643,6 +1690,21 @@ fn set_blockers(conn: &Connection, id: &TaskId, blocked_by: &[TaskId], now: i64)
     Ok(())
 }
 
+pub(super) fn serialize_invocation(invocation: Option<&SlashInvocation>) -> Result<Option<String>> {
+    invocation
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| StoreError::Invalid(format!("could not serialize slash invocation: {err}")))
+}
+
+fn parse_invocation(
+    raw: Option<String>,
+    column: &'static str,
+) -> rusqlite::Result<Option<SlashInvocation>> {
+    raw.map(|s| serde_json::from_str(&s).map_err(|_| bad_value(column, &s)))
+        .transpose()
+}
+
 fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: get_id(row, "id")?,
@@ -1677,6 +1739,8 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
             })
             .transpose()?,
         worktree: None,
+        invoked_skill_path: row.get("invoked_skill_path")?,
+        invocation: parse_invocation(row.get("invocation_json")?, "invocation_json")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -1688,6 +1752,7 @@ fn comment_from_row(row: &Row<'_>) -> rusqlite::Result<TaskComment> {
         task_id: get_id(row, "task_id")?,
         author: get_actor(row, "author")?,
         body: row.get("body")?,
+        invocation: parse_invocation(row.get("invocation_json")?, "invocation_json")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -1717,6 +1782,8 @@ pub(crate) mod tests {
             model_override: None,
             effort_override: None,
             model_override_set_by: None,
+            invoked_skill_path: None,
+            invocation: None,
         }
     }
 

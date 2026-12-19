@@ -1490,6 +1490,8 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             cost_e7: None,
+            message_kind: None,
+            invocation: None,
             created_at: 2,
             finished_at: None,
         });
@@ -1524,6 +1526,8 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             cost_e7: None,
+            message_kind: None,
+            invocation: None,
             created_at: 1,
             finished_at: Some(1),
         };
@@ -1629,6 +1633,8 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             cost_e7: None,
+            message_kind: None,
+            invocation: None,
             created_at: 2,
             finished_at: None,
         });

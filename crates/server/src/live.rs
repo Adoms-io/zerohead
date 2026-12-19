@@ -1818,6 +1818,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -1855,6 +1857,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(&t_action.id, &agent_actor, "Start local Redis to continue.")
@@ -1889,6 +1893,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.flag_for_owner(
@@ -1925,6 +1931,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let t_dep = db
@@ -1945,6 +1953,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(&t_dep.id, &agent_actor, "Waiting on upstream.")
@@ -1978,6 +1988,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         let wakeup = db
@@ -2027,6 +2039,8 @@ mod tests {
                 model_override: None,
                 effort_override: None,
                 model_override_set_by: None,
+                invoked_skill_path: None,
+                invocation: None,
             })
             .unwrap();
         db.add_comment(

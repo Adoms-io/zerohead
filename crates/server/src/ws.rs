@@ -1157,7 +1157,18 @@ async fn handle(
                 Ok(())
             })
             .await?;
-            crate::standalone_chat::dispatch(&state, &method, raw).await
+            crate::standalone_chat::dispatch(&state, &method, raw, session.remote).await
+        }
+        "slash.execute" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::slash::dispatch(&state, raw, session.remote).await
         }
         "attachments.list"
         | "attachments.read"

@@ -40,7 +40,7 @@ pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
     StoredConnector,
 };
-pub use costs::{BudgetPosition, NewCost, NewEstimate};
+pub use costs::{BudgetPosition, EntityCostTotals, NewCost, NewEstimate};
 pub use inbox::{AgentNoticeParams, OwnerFlagOutcome, ReportReplyPropagation, ReportUpOutcome};
 pub use routines::{NewRoutine, RoutineFire, RoutineFired, RoutinePatch};
 pub use runs::{RecordedProcess, RecordedRuntime, RunFilter, RunFinish, RunTargetInfo};
@@ -91,6 +91,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0033_agent_projects.sql"),
     include_str!("../../migrations/company/0034_full_subagent_control.sql"),
     include_str!("../../migrations/company/0035_media_library_index.sql"),
+    include_str!("../../migrations/company/0036_skill_invocations.sql"),
 ];
 
 pub struct CompanyDb {
@@ -1708,6 +1709,87 @@ pub(crate) mod tests {
             let db = CompanyDb::open(dir.path()).unwrap();
             assert!(db.company_settings().unwrap().granular_connector_access);
         }
+    }
+
+    #[test]
+    fn migration_0036_adds_skill_invocation_columns_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("company.sqlite");
+        let conn = db::open(&path, &MIGRATIONS[..35]).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, number, title, description, status, kind, priority, created_by, created_at, updated_at)
+             VALUES ('t-old', 1, 'Old task', '', 'todo', 'work', 'medium', 'user', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_comments (id, task_id, author, body, created_at)
+             VALUES ('c-old', 't-old', 'user', 'hello', 2)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = CompanyDb::open(dir.path()).unwrap();
+        let old = db.get_task(&TaskId::from("t-old")).unwrap();
+        assert!(old.invoked_skill_path.is_none());
+        assert!(old.invocation.is_none());
+        let old_comments = db.list_comments(&old.id).unwrap();
+        assert_eq!(old_comments.len(), 1);
+        assert!(old_comments[0].invocation.is_none());
+
+        let inv = zerohead_core::SlashInvocation {
+            kind: zerohead_core::SlashKind::Skill,
+            execution_mode: zerohead_core::SlashExecutionMode::SkillExpansion,
+            command: "/review".into(),
+            label: "Review".into(),
+            surface: Some(zerohead_core::SlashSurface::Tasks),
+            args: Some("main.rs".into()),
+            skill_path: Some("skills/review.md".into()),
+            skill_scope: Some(zerohead_core::SkillScope::Company),
+            scope_agent_id: None,
+            harness: None,
+        };
+        let created = db
+            .create_task(NewTask {
+                title: "/review main.rs".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                inherit_default_project: false,
+                assignee_agent_id: None,
+                assignee_team_id: None,
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: vec![],
+                workspace_mode: None,
+                model_override: None,
+                effort_override: None,
+                model_override_set_by: None,
+                invoked_skill_path: Some("skills/review.md".into()),
+                invocation: Some(inv.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            created.invoked_skill_path.as_deref(),
+            Some("skills/review.md")
+        );
+        assert_eq!(created.invocation.as_ref(), Some(&inv));
+
+        let (comment, _, _) = db
+            .add_comment_with_uploads_and_invocation(
+                &created.id,
+                &Actor::User,
+                "/review main.rs",
+                &[],
+                Some(&inv),
+            )
+            .unwrap();
+        assert_eq!(comment.invocation.as_ref(), Some(&inv));
+        let listed = db.list_comments(&created.id).unwrap();
+        assert_eq!(listed[0].invocation.as_ref(), Some(&inv));
     }
 
     #[test]

@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use zerohead_core::{
-    Actor, Agent, AgentId, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
-    MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemoryProposalResolution,
-    MemorySearchHit, MemorySnippetPart, Task, TaskComment, Team, TeamId,
+    Actor, AdapterKind, Agent, AgentId, CompanyId, Event, HarnessCommandSource, MemoryAuthor,
+    MemoryChange, MemoryChangedPath, MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal,
+    MemoryProposalResolution, MemorySearchHit, MemorySnippetPart, SkillScope, SlashExecutionMode,
+    SlashInvocation, SlashKind, SlashSurface, Task, TaskComment, TaskKind, Team, TeamId,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryRepo, Page, PageInfo, PathAction, Proposal, SearchHit,
@@ -266,14 +267,17 @@ impl Engine {
 
     /// Reads the relevant summary for a run's prompt, from the memory the agent uses. Any memory
     /// failure is logged and treated as empty so it never prevents a run.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn memory_brief(
         &self,
         company_id: &CompanyId,
         db: &CompanyDb,
         agent: &Agent,
+        effective_adapter: AdapterKind,
         task: Option<&Task>,
         comments: &[TaskComment],
         team_memory: Option<&TeamMemory>,
+        last_consumed_run_at: Option<i64>,
     ) -> Option<MemoryBrief> {
         let scope = MemoryScope::for_agent(agent);
         let repo = match self.memory_in(company_id, &scope) {
@@ -423,16 +427,314 @@ impl Engine {
             &fts_scores,
         );
 
-        if summary.trim().is_empty() && team_pages.is_empty() && skills.is_empty() {
+        let (invoked_skill, invoked_skill_ref) = match task {
+            Some(task) => {
+                match self.resolve_invoked_skill(
+                    db,
+                    &repo,
+                    &scope,
+                    agent,
+                    effective_adapter,
+                    team_memory,
+                    &team_ids,
+                    task,
+                    comments,
+                    last_consumed_run_at,
+                ) {
+                    Some((rendered, skill_ref)) => (Some(rendered), skill_ref),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+
+        if summary.trim().is_empty()
+            && team_pages.is_empty()
+            && skills.is_empty()
+            && invoked_skill.is_none()
+        {
             None
         } else {
             Some(MemoryBrief {
                 summary,
                 team_pages,
                 skills,
+                invoked_skill,
+                invoked_skill_ref,
             })
         }
     }
+
+    /// Re-validates and resolves an explicitly invoked `/` skill or expandable harness command
+    /// for the task/comment triggering this wakeup. Never trusts client-supplied bodies and never
+    /// injects personal skills passively.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_invoked_skill(
+        &self,
+        db: &CompanyDb,
+        repo: &MemoryRepo,
+        scope: &MemoryScope,
+        agent: &Agent,
+        effective_adapter: AdapterKind,
+        team_memory: Option<&TeamMemory>,
+        team_ids: &HashSet<String>,
+        task: &Task,
+        comments: &[TaskComment],
+        last_consumed_run_at: Option<i64>,
+    ) -> Option<(String, Option<(String, SkillScope)>)> {
+        let invocation = triggering_invocation(task, comments, last_consumed_run_at)?;
+
+        if invocation.kind == SlashKind::HarnessCommand {
+            return self.resolve_invoked_harness_command(invocation, effective_adapter, task);
+        }
+
+        let skill_path = invocation.skill_path.as_deref()?;
+        let skill_scope = invocation.skill_scope?;
+
+        let parsed = match skill_scope {
+            SkillScope::Personal => {
+                if !zerohead_memory::is_personal_skill_path(skill_path)
+                    || !self.inner.store.root().join("skills").is_dir()
+                {
+                    return None;
+                }
+                let personal_repo =
+                    MemoryRepo::open_personal_skills(self.inner.store.root()).ok()?;
+                let page = personal_repo.read(skill_path).ok()?;
+                zerohead_memory::parse_skill_document(skill_path, &page.content)
+            }
+            SkillScope::PersonalExternal => {
+                let virtual_path = skill_path.strip_prefix("personal-")?;
+                let (source_slug, slug) = crate::skills::parse_external_skill_path(virtual_path)?;
+                let source = self
+                    .inner
+                    .store
+                    .personal_skill_source_by_slug(source_slug)
+                    .ok()??;
+                let file = crate::skills::scan_registered_folder(Path::new(&source.path))
+                    .ok()?
+                    .into_iter()
+                    .find(|f| f.slug == slug)?;
+                file.parsed
+            }
+            SkillScope::Company => {
+                if *scope != MemoryScope::Company || team_folder_of(skill_path).is_some() {
+                    return None;
+                }
+                let page = repo.read(skill_path).ok()?;
+                zerohead_memory::parse_skill_document(skill_path, &page.content)
+            }
+            SkillScope::Team => {
+                if *scope != MemoryScope::Company
+                    || !team_memory.is_some_and(|tm| tm.reaches(skill_path))
+                {
+                    return None;
+                }
+                let page = repo.read(skill_path).ok()?;
+                zerohead_memory::parse_skill_document(skill_path, &page.content)
+            }
+            SkillScope::Agent => {
+                if !matches!(scope, MemoryScope::Agent(id) if id == &agent.id)
+                    || invocation.scope_agent_id.as_ref() != Some(&agent.id)
+                {
+                    return None;
+                }
+                let page = repo.read(skill_path).ok()?;
+                zerohead_memory::parse_skill_document(skill_path, &page.content)
+            }
+            SkillScope::External => {
+                if *scope != MemoryScope::Company {
+                    return None;
+                }
+                let (source_slug, slug) = crate::skills::parse_external_skill_path(skill_path)?;
+                let source = db
+                    .list_skill_sources()
+                    .ok()?
+                    .into_iter()
+                    .find(|s| s.slug == source_slug)?;
+                if let Some(tid) = &source.team_id
+                    && !team_ids.contains(tid.as_str())
+                {
+                    return None;
+                }
+                let file = crate::skills::scan_external_folder(Path::new(&source.path))
+                    .ok()?
+                    .into_iter()
+                    .find(|f| f.slug == slug)?;
+                file.parsed
+            }
+        };
+
+        if parsed.meta.frontmatter_error.is_some()
+            || !parsed.meta.user_invocable
+            || !crate::skills::applies_to_agent(&parsed.meta.applies_to, agent, team_ids)
+        {
+            return None;
+        }
+        let required_surface = match invocation.surface {
+            Some(SlashSurface::Bridge) => {
+                if matches!(
+                    skill_scope,
+                    SkillScope::Personal | SkillScope::PersonalExternal
+                ) {
+                    return None;
+                }
+                "bridge"
+            }
+            Some(SlashSurface::Tasks | SlashSurface::HomeDock) => "tasks",
+            Some(SlashSurface::Assistants) => "assistants",
+            Some(SlashSurface::Chat) => return None,
+            None => {
+                if task.kind == TaskKind::Chat {
+                    "assistants"
+                } else {
+                    "tasks"
+                }
+            }
+        };
+        let surface_ok = parsed.meta.surfaces.is_empty()
+            || parsed
+                .meta
+                .surfaces
+                .iter()
+                .any(|s| s == "all" || s == required_surface);
+        if !surface_ok {
+            return None;
+        }
+        let label = sanitize_single_line(&parsed.meta.name, &invocation.label);
+        let args = invocation.args.as_deref().unwrap_or("");
+        let rendered = crate::skills::render_invoked_skill(
+            &label,
+            &parsed.body,
+            args,
+            &parsed.frontmatter.arguments,
+        );
+        Some((rendered, Some((skill_path.to_owned(), skill_scope))))
+    }
+
+    fn resolve_invoked_harness_command(
+        &self,
+        invocation: &SlashInvocation,
+        effective_adapter: AdapterKind,
+        _task: &Task,
+    ) -> Option<(String, Option<(String, SkillScope)>)> {
+        if invocation.execution_mode != SlashExecutionMode::SkillExpansion
+            || invocation.harness != Some(effective_adapter)
+            || matches!(
+                invocation.surface,
+                Some(SlashSurface::Bridge | SlashSurface::Chat)
+            )
+        {
+            return None;
+        }
+        let raw_cmd = invocation.command.trim_start_matches('/');
+        let cmd_name = harness_namespace(effective_adapter)
+            .and_then(|ns| {
+                raw_cmd
+                    .strip_prefix(ns)
+                    .and_then(|rest| rest.strip_prefix(':'))
+            })
+            .unwrap_or(raw_cmd);
+        let commands = self
+            .inner
+            .store
+            .harness_commands(effective_adapter)
+            .ok()
+            .flatten()
+            .map(|c| c.commands)
+            .unwrap_or_else(|| zerohead_runner::commands::builtins(effective_adapter));
+        let mut selected: Option<zerohead_core::HarnessCommandEntry> = None;
+        for c in commands.into_iter().filter(|c| {
+            c.name == cmd_name && c.execution_mode == SlashExecutionMode::SkillExpansion
+        }) {
+            if c.source == HarnessCommandSource::Disk {
+                selected = Some(c);
+                break;
+            }
+            if selected.is_none() {
+                selected = Some(c);
+            }
+        }
+        let cmd = selected?;
+        let label = sanitize_single_line(&invocation.label, &cmd.name);
+        let args = invocation.args.as_deref().unwrap_or("");
+        let rendered = match cmd.source {
+            HarnessCommandSource::Disk => {
+                let raw = self.inner.config.harness_command_prompt.as_ref()?(
+                    effective_adapter,
+                    &cmd.name,
+                )?;
+                let body = zerohead_memory::split_frontmatter(&raw)
+                    .ok()
+                    .flatten()
+                    .map(|(_, body)| body)
+                    .unwrap_or(&raw);
+                crate::skills::render_invoked_skill(&label, body, args, &[])
+            }
+            HarnessCommandSource::Builtin
+                if effective_adapter == AdapterKind::Codex && cmd.name == "review" =>
+            {
+                crate::skills::render_invoked_skill(
+                    &label,
+                    crate::skills::CODEX_REVIEW_PROMPT,
+                    args,
+                    &[],
+                )
+            }
+            _ => return None,
+        };
+        Some((rendered, None))
+    }
+}
+
+fn harness_namespace(kind: AdapterKind) -> Option<&'static str> {
+    match kind {
+        AdapterKind::ClaudeCode => Some("claude"),
+        AdapterKind::Antigravity => Some("agy"),
+        AdapterKind::Codex => Some("codex"),
+        AdapterKind::Opencode => Some("opencode"),
+        AdapterKind::Cursor => Some("cursor"),
+        AdapterKind::Pi | AdapterKind::Http | AdapterKind::Process => None,
+    }
+}
+
+fn is_expandable_invocation(inv: &SlashInvocation) -> bool {
+    inv.execution_mode == SlashExecutionMode::SkillExpansion
+        && matches!(inv.kind, SlashKind::Skill | SlashKind::HarnessCommand)
+}
+
+fn triggering_invocation<'a>(
+    task: &'a Task,
+    comments: &'a [TaskComment],
+    last_consumed_run_at: Option<i64>,
+) -> Option<&'a SlashInvocation> {
+    for comment in comments.iter().rev() {
+        if task.kind == TaskKind::Chat && matches!(comment.author, Actor::Agent(_)) {
+            break;
+        }
+        if let Some(ts) = last_consumed_run_at
+            && comment.created_at < ts
+        {
+            break;
+        }
+        if comment.author != Actor::User {
+            continue;
+        }
+        if let Some(inv) = comment
+            .invocation
+            .as_ref()
+            .filter(|i| is_expandable_invocation(i))
+        {
+            return Some(inv);
+        }
+    }
+    if last_consumed_run_at.is_none() {
+        return task
+            .invocation
+            .as_ref()
+            .filter(|i| is_expandable_invocation(i));
+    }
+    None
 }
 
 pub fn author_for_user() -> Author {
