@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { Navigate, useLocation, useNavigate, type RouteObject } from "react-router";
 import { useCompanies } from "./api/hooks";
 import { useApi } from "./api/provider";
-import { hasStandaloneChat } from "./api/serverInfo";
+import { hasPersonalSkills, hasStandaloneChat } from "./api/serverInfo";
 import { AppShell } from "./components/AppShell";
 import { RemoteProblemView } from "./components/RemoteProblemView";
 import { Button, ErrorState, LoadingState } from "./components/ui";
@@ -357,7 +357,7 @@ function AuthenticatedShell() {
   }
 
   const zeroCompanyShellRoute =
-    /^\/skills(?:\/|$)/.test(location.pathname) ||
+    (hasPersonalSkills(connection.server) && /^\/skills(?:\/|$)/.test(location.pathname)) ||
     (hasStandaloneChat(connection.server) &&
       (location.pathname === "/chat" ||
         location.pathname.startsWith("/chat/") ||

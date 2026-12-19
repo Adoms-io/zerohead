@@ -16,9 +16,11 @@ export function usePickerOptions(adapter?: AdapterKind, model?: string | null) {
       const ids = new Set(models.map((m) => m.id));
       for (const m of router.data?.models ?? []) if (!ids.has(m.id)) models.push(m);
     }
-    const selected = models.find((m) =>
-      model ? m.id === model || m.resolved_id === model : m.is_default,
-    );
+    const selected =
+      models.find((m) => (model ? m.id === model || m.resolved_id === model : m.is_default)) ??
+      (model?.startsWith("openrouter/") && (adapter === "pi" || adapter === "opencode")
+        ? router.data?.models.find((m) => m.id === model.slice("openrouter/".length))
+        : undefined);
     const options: Record<string, Option[]> = {
       model: models.map((m) => ({ value: m.id, label: m.label })),
       effort: (selected?.effort_levels ?? []).map((value) => ({ value, label: value })),
@@ -43,22 +45,26 @@ export function SlashSubPicker({
 }: MenuProps<Option> & { picker: string }) {
   return (
     <div className="slash-menu" role="listbox" aria-label={"Choose " + picker} id={id}>
-      <div className="slash-heading">Choose {picker}</div>
-      {options.map((option, i) => (
-        <button
-          type="button"
-          role="option"
-          tabIndex={-1}
-          key={option.value}
-          id={id + i}
-          aria-selected={i === active}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => choose(i)}
-        >
-          <code>{option.label}</code>
-          {option.label !== option.value && <span>{option.value}</span>}
-        </button>
-      ))}
+      <div role="group" aria-labelledby={id + "-heading"}>
+        <div id={id + "-heading"} className="slash-heading">
+          Choose {picker}
+        </div>
+        {options.map((option, i) => (
+          <button
+            type="button"
+            role="option"
+            tabIndex={-1}
+            key={option.value}
+            id={id + i}
+            aria-selected={i === active}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => choose(i)}
+          >
+            <code>{option.label}</code>
+            {option.label !== option.value && <span>{option.value}</span>}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

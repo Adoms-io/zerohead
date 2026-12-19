@@ -50,7 +50,7 @@ export function useSlashActions(
       setConfirmation(undefined);
       if (outcome.created_thread_id) {
         void navigate(`/assistants/${target.agent_id}/${outcome.created_thread_id}`);
-      } else if (/^\/(skills|help)(?:\s|$)/.test(input)) {
+      } else if (/^\/(skills|help)$/.test(input.trim())) {
         void navigate("/skills");
       } else if (!outcome.message || !outcome.updated_chat) {
         setNotice(outcome.notice);

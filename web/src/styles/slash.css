@@ -12,7 +12,7 @@
 }
 .slash-trigger,
 .slash-chip {
-  font-family: var(--font-mono);
+  font-family: var(--font-code);
   color: var(--text-muted);
   border-radius: var(--rounded-control);
 }
@@ -32,6 +32,11 @@
   padding: 2px 6px;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+[data-design="alpine"] .chat-owner .slash-chip {
+  background: var(--pine-current);
+  border-color: transparent;
+  color: var(--pine-text);
 }
 .slash-menu,
 .slash-warning {

@@ -668,3 +668,15 @@ describe("the archive in the cache (plan/12)", () => {
     expect(qc.getQueryData<Agent[]>(queryKeys.archivedAgents("c1"))).toEqual([]);
   });
 });
+
+it.each([
+  { event: "agent.deleted", data: { agent_id: "a" } },
+  { event: "team.deleted", data: { team_id: "t" } },
+  { event: "connector.deleted", data: { connector_id: "c" } },
+] as const)("invalidates scoped slash catalogs on $event", (frame) => {
+  const cache = new QueryClient();
+  const key = [...queryKeys.slashCatalog, { surface: "tasks", company_id: "co" }];
+  cache.setQueryData(key, []);
+  applyEventToQueryCache(cache, { company_id: "co", seq: 1, ...frame });
+  expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
+});

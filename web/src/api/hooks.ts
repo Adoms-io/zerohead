@@ -3211,11 +3211,12 @@ export function useSendStandaloneChatMessage() {
         queryKeys.standaloneChat(params.chat_id),
         (prev) => {
           if (!prev) return prev;
-          // A synchronous notice occupies both fields with the same id.
-          const beforeReply = res.user_message.id === res.assistant_message.id
-            ? prev.messages
-            : mergeStandaloneChatMessage(prev.messages, res.user_message);
-          const messages = mergeStandaloneChatMessage(beforeReply, res.assistant_message);
+          // Merge the pair atomically, including when either event arrived first.
+          // Synchronous notices occupy both fields with the same id.
+          const messages = [res.user_message, res.assistant_message].reduce(
+            mergeStandaloneChatMessage,
+            prev.messages,
+          );
           const mergedAssistant = messages.find((m) => m.id === res.assistant_message.id);
           const stillRunning = mergedAssistant?.status === "running";
           return {

@@ -749,7 +749,7 @@ export function TaskDetailPage() {
               <Link to="/tasks">Tasks</Link> / {task.number}
             </p>
             <SlashInvocationChip invocation={task.invocation} />
-            <h1 className="say">{task.invocation?.args || task.title}</h1>
+            <h1 className="say">{task.invocation?.args || task.invocation?.label || task.title}</h1>
             <div className="meta-row state-line">
               <span className="state-words">
                 {pageState.alert ? (

@@ -108,7 +108,7 @@ export function SkillDetailPage() {
   if (!supported) {
     return (
       <Card className="p-4 text-sm text-[var(--text-secondary)]">
-        Update zerohead on this computer to manage Company Skills.
+        Update zerohead on this computer to manage {personal ? "personal skills" : "company skills"}.
       </Card>
     );
   }
@@ -529,7 +529,7 @@ export function SkillDetailPage() {
                     type="button"
                     variant="ghost"
                     size="sm"
-                    disabled={undoChange.isPending}
+                    disabled={undoChange.isPending || undoPersonal.isPending}
                     onClick={() => setUndoTarget({ id: ch.id, message: ch.message })}
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />

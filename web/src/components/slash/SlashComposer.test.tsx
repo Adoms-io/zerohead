@@ -5,7 +5,7 @@ import { COMPANY, renderInShell } from "../../test/harness";
 import { SlashComposer } from "./SlashComposer";
 import { useSlashActions } from "./useSlashActions";
 
-function Field({ send }: { send: (value: string) => void }) {
+function Field({ send, model }: { send: (value: string) => void; model: string }) {
   const [value, setValue] = useState("");
   const actions = useSlashActions({ surface: "tasks", company_id: COMPANY.id, task_id: "task-1" });
   async function submit(text: string) {
@@ -16,7 +16,7 @@ function Field({ send }: { send: (value: string) => void }) {
       {actions.feedback}
       <SlashComposer
         context={{ surface: "chat", adapter: "pi" }}
-        model="fast"
+        model={model}
         aria-label="Write"
         value={value}
         onValueChange={setValue}
@@ -44,12 +44,12 @@ const entries = ["report", "read", "model", "effort", "company", "harness", "cos
   }),
 );
 
-async function setup() {
+async function setup(model = "fast") {
   const send = vi.fn();
   const result = await renderInShell({
     entry: "/compose",
     serverApiLevel: 56,
-    routes: [{ path: "compose", element: <Field send={send} /> }],
+    routes: [{ path: "compose", element: <Field send={send} model={model} /> }],
     handlers: {
       "companies.list": () => ({ companies: [COMPANY] }),
       "harness.list": () => ({
@@ -66,7 +66,9 @@ async function setup() {
           },
         ],
       }),
-      "openrouter.models": () => ({ models: [{ id: "provider/remote", label: "Remote" }] }),
+      "openrouter.models": () => ({
+        models: [{ id: "provider/remote", label: "Remote", effort_levels: ["medium"] }],
+      }),
       "slash.catalog": () => ({ entries }),
       "slash.execute": (p) => ({
         outcome:
@@ -88,11 +90,19 @@ it("navigates grouped cached options, completes qualified names and leaves paths
   const { input, press, send, calls, change } = await setup();
   fireEvent.click(screen.getByLabelText("Show slash commands"));
   const menu = await screen.findByRole("listbox");
-  expect(within(menu).getByText("Model & session")).toBeVisible();
+  expect(input).toHaveRole("combobox");
+  expect(input).toHaveAttribute("aria-haspopup", "listbox");
+  expect(input).toHaveAttribute("aria-expanded", "true");
+  expect(input).toHaveAttribute("aria-controls", menu.id);
+  for (const name of ["Skills", "Model & session", "pi commands"]) {
+    const group = within(menu).getByRole("group", { name });
+    expect(within(group).getAllByRole("option").length).toBeGreaterThan(0);
+  }
   expect(within(menu).getByText("pi commands")).toBeVisible();
   const selected = () => within(menu).getByRole("option", { selected: true });
   press("ArrowUp");
   expect(selected()).toHaveTextContent("/test");
+  expect(input).toHaveAttribute("aria-activedescendant", selected().id);
   press("ArrowDown");
   expect(selected()).toHaveTextContent("/report");
   press("n", true);
@@ -108,6 +118,8 @@ it("navigates grouped cached options, completes qualified names and leaves paths
   change("/r");
   press("Escape");
   expect(input).toHaveValue("/r");
+  expect(input).toHaveAttribute("aria-expanded", "false");
+  expect(input).not.toHaveAttribute("aria-activedescendant");
   expect(screen.queryByRole("listbox")).toBeNull();
   change("/usr/local/bin/foo");
   press("Enter");
@@ -198,13 +210,51 @@ it("warns before sending a scoped skill after an assignee switch", async () => {
   fireEvent.keyDown(input, { key: "Tab" });
   fireEvent.change(screen.getByLabelText("Assign task to"), { target: { value: "" } });
   expect(await screen.findByText(/cannot reach the selected skill/)).toBeVisible();
+  const button = screen.getByRole("button", { name: "Send task" });
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.submit(button.closest("form")!);
   expect(create).not.toHaveBeenCalled();
   fireEvent.change(screen.getByLabelText("Assign task to"), { target: { value: ADA.id } });
   await waitFor(() => expect(screen.queryByText(/cannot reach the selected skill/)).toBeNull());
+  expect(button).toBeEnabled();
   fireEvent.change(input, { target: { value: "/report revenue" } });
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+  expect(create).not.toHaveBeenCalled();
   fireEvent.keyDown(input, { key: "Enter" });
   await screen.findByText(/Task #2 given/);
   expect(create).toHaveBeenCalledWith(
     expect.objectContaining({ title: "/report revenue", assignee_agent_id: ADA.id }),
   );
+});
+
+it.each(["model", "effort", "harness", "company"])(
+  "Enter opens the /%s picker like a click",
+  async (picker) => {
+    const { change, press, calls, input } = await setup();
+    change("/" + picker);
+    await screen.findByRole("listbox");
+    press("Enter");
+    expect(input).toHaveValue("/" + picker + " ");
+    const name = "Choose " + picker;
+    expect(await screen.findByRole("group", { name })).toBeVisible();
+    change("/" + picker);
+    fireEvent.click(within(screen.getByRole("listbox")).getByText("/" + picker));
+    expect(screen.getByRole("listbox", { name })).toBeVisible();
+    expect(calls.some((c) => c.method === "slash.execute")).toBe(false);
+    change("/" + picker);
+    press("Escape");
+    press("Enter");
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === "slash.execute")?.params.input).toBe("/" + picker),
+    );
+  },
+);
+
+it("uses the provider model's supported efforts for a prefixed model ID", async () => {
+  const { change } = await setup("openrouter/provider/remote");
+  change("/effort ");
+  const picker = await screen.findByRole("listbox", { name: "Choose effort" });
+  expect(within(picker).getByRole("option")).toHaveTextContent("medium");
 });

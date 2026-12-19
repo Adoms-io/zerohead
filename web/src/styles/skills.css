@@ -56,7 +56,7 @@
 }
 .skill-fields input:not([type="checkbox"]) {
   background: var(--raised);
-  border: 1px solid var(--line);
+  border: 1px solid var(--field-line);
   border-radius: var(--rounded-control);
   padding: 7px;
   width: 100%;

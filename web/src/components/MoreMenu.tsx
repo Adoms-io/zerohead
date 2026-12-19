@@ -76,13 +76,14 @@ export function MoreMenu({
   const assistantsOn = hasAssistants(connection.server);
   const standaloneChatOn = hasStandaloneChat(connection.server);
   const { confirmLeave } = useUnsavedGuard();
+  const skillsCurrent = /^\/skills(?:\/|$)/.test(pathname);
   const memoryInMore = hasCompanies && variant === "tab" && inboxOn;
   const teamInMore = hasCompanies && variant === "tab" && assistantsOn;
   const assistantsInMore = hasCompanies && variant === "tab" && assistantsOn && standaloneChatOn;
   const current =
     (isMorePath(pathname) && (variant === "tab" || !/^\/(projects|budgets)(\/|$)/.test(pathname))) ||
     (assistantsInMore && (pathname === "/assistants" || pathname.startsWith("/assistants/"))) ||
-    (variant === "tab" && /^\/skills(?:\/|$)/.test(pathname)) ||
+    (variant === "tab" && skillsCurrent) ||
     (memoryInMore && (pathname === "/memory" || pathname.startsWith("/memory/"))) ||
     (teamInMore && (pathname === "/agents" || pathname.startsWith("/agents/")));
 
@@ -159,7 +160,12 @@ export function MoreMenu({
           ) : null}
           {variant === "tab" && hasPersonalSkills(connection.server) && (
             <DropdownMenu.Item asChild>
-              <Link to="/skills" className="menu-item" aria-current={/^\/skills(?:\/|$)/.test(pathname) ? "page" : undefined}>
+              <Link
+                to="/skills"
+                className="menu-item"
+                data-current={skillsCurrent ? "true" : undefined}
+                aria-current={skillsCurrent ? "page" : undefined}
+              >
                 <BookMarked className="icon" aria-hidden="true" />
                 Skills
               </Link>

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useId,
   useRef,
   useState,
@@ -21,12 +22,13 @@ interface Props extends Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value
   value: string;
   onValueChange: (value: string) => void;
   onRun: (value: string) => void;
+  onSubmissionBlocked?: (blocked: boolean) => void;
 }
 
 export function SlashComposer(props: Props) {
   const { connection } = useApi();
   if (hasSlashDispatch(connection.server)) return <CommandField {...props} />;
-  const { context, agent, model, onRun, onValueChange, ...input } = props;
+  const { context, agent, model, onRun, onValueChange, onSubmissionBlocked, ...input } = props;
   return <textarea {...input} onChange={(e) => onValueChange(e.target.value)} />;
 }
 
@@ -37,6 +39,7 @@ function CommandField({
   value,
   onValueChange,
   onRun,
+  onSubmissionBlocked,
   onKeyDown,
   ...input
 }: Props) {
@@ -61,7 +64,8 @@ function CommandField({
   const entries = (catalog.data ?? []).filter((e) => !dock || e.kind === "skill");
   const exact = entries.find((e) => commandName(e) === name || e.qualified_name === name);
   const picker = args !== undefined ? exact?.picker : undefined;
-  const commands = match && args === undefined ? filterCommands(entries, name) : [];
+  const groups = match && args === undefined ? filterCommands(entries, name) : [];
+  const commands = groups.flatMap((group) => group.entries);
   const choices = picker
     ? (options[picker] ?? []).filter((o) =>
         (o.label + " " + o.value).toLowerCase().includes(args!.toLowerCase()),
@@ -73,17 +77,25 @@ function CommandField({
     : commands.findIndex((e) => commandName(e) === name);
   const active = selection !== null && selection < count ? selection : Math.max(0, preferred);
 
-  const unavailable =
+  // Keep an explicitly chosen skill bound to its original scope across assignee changes.
+  const selected = chosen && commandName(chosen) === name ? chosen : undefined;
+  const scoped =
     dock &&
     !!name &&
-    catalog.isSuccess &&
-    ((chosen && commandName(chosen) === name && chosen.skill_path !== exact?.skill_path) ||
-      (!exact &&
-        (skills.data ?? []).some(
-          (s) =>
-            (s.team_id || s.applies_to.agents.length || s.applies_to.teams.length) &&
-            (s.slash === name || name.endsWith(":" + s.slash)),
-        )));
+    (skills.data ?? []).some(
+      (s) =>
+        (s.team_id || s.applies_to.agents.length || s.applies_to.teams.length) &&
+        (s.slash === name || name.endsWith(":" + s.slash)),
+    );
+  const unavailable =
+    dock &&
+    (selected
+      ? selected.skill_path !== exact?.skill_path || selected.skill_scope !== exact?.skill_scope
+      : scoped && !exact);
+  const blocked = unavailable || (dock && !!name && catalog.isPending);
+  useLayoutEffect(() => {
+    onSubmissionBlocked?.(blocked);
+  }, [blocked, onSubmissionBlocked]);
 
   const open =
     count > 0 && !unavailable && dismissed !== value && !input.disabled && !input.readOnly;
@@ -108,7 +120,7 @@ function CommandField({
     }
     const entry = commands[index]!;
     const text = "/" + commandName(entry);
-    if (!tab && entry.runs_without_args) {
+    if (!tab && !entry.picker && entry.runs_without_args) {
       setDismissed(value);
       onRun(text);
     } else {
@@ -137,7 +149,7 @@ function CommandField({
 
   return (
     <div className="slash-field">
-      {unavailable && !open && (
+      {unavailable && !catalog.isPending && (
         <div className="slash-warning" role="alert">
           This assignee cannot reach the selected skill. Choose another assignee or skill.
         </div>
@@ -152,12 +164,7 @@ function CommandField({
             choose={choose}
           />
         ) : (
-          <SlashMenu
-            id={id}
-            active={active}
-            options={commands}
-            choose={(i) => choose(i, !!commands[i]?.picker)}
-          />
+          <SlashMenu id={id} active={active} options={groups} choose={choose} />
         ))}
       <textarea
         {...input}
@@ -165,6 +172,9 @@ function CommandField({
         value={value}
         onChange={(e) => change(e.target.value)}
         onKeyDown={keyDown}
+        role="combobox"
+        aria-haspopup="listbox"
+        aria-expanded={open}
         aria-autocomplete="list"
         aria-controls={open ? id : undefined}
         aria-activedescendant={open ? id + active : undefined}

@@ -1,7 +1,8 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import * as provider from "../api/provider";
-import { COMPANY, renderInShell } from "../test/harness";
+import { COMPANY, renderInShell, RpcFailure } from "../test/harness";
 import { previewSkill } from "../components/skills/SlashFields";
 import { SkillsPage } from "./SkillsPage";
 import { SkillDetailPage } from "./SkillDetailPage";
@@ -30,7 +31,7 @@ const detail = {
   recent_feedback: [],
 };
 
-function workspace(entry = "/skills", company = false) {
+function workspace(entry = "/skills", company = false, failRefresh = false) {
   const companies = company ? [COMPANY] : [];
   return renderInShell({
     entry,
@@ -54,9 +55,12 @@ function workspace(entry = "/skills", company = false) {
       "harness.list": () => ({
         harnesses: [{ harness: "pi", label: "Tool", state: "connected", install: { run: null } }],
       }),
-      "harness.commands": () => ({
-        catalogs: [{ harness: "pi", commands: [{ name: "check", description: "Check work" }] }],
-      }),
+      "harness.commands": ({ refresh }) => {
+        if (refresh && failRefresh) throw new RpcFailure("conflict", "The tool is offline.");
+        return {
+          catalogs: [{ harness: "pi", commands: [{ name: "check", description: "Check work" }] }],
+        };
+      },
     },
   });
 }
@@ -169,3 +173,74 @@ it.each(["hosted", "isRemote"])(
     ).toBe(false);
   },
 );
+
+it("preserves search and tab focus but clears folder state on a scope change", async () => {
+  const user = userEvent.setup();
+  await workspace("/skills", true);
+  await screen.findByText("Company notes");
+  const search = screen.getByLabelText("Filter skills");
+  await user.type(search, "notes");
+  await user.click(screen.getByText("Import / Link folder"));
+  fireEvent.change(screen.getByLabelText("Local folder path"), {
+    target: { value: "/from/company" },
+  });
+  const personal = screen.getByRole("button", { name: "Personal" });
+  personal.focus();
+  await user.keyboard("{Enter}");
+  expect(personal).toHaveFocus();
+  expect(personal).toHaveAttribute("aria-pressed", "true");
+  expect(search).toHaveValue("notes");
+  expect(screen.queryByLabelText("Local folder path")).toBeNull();
+  await user.click(screen.getByText("Import / Link folder"));
+  expect(screen.getByLabelText("Local folder path")).toHaveValue("");
+});
+
+it("allows personal creation and folder presets from All with a company", async () => {
+  const { calls } = await workspace("/skills", true);
+  await screen.findByText("Company notes");
+  fireEvent.click(screen.getByText("New skill"));
+  fireEvent.change(screen.getByLabelText("Skill scope"), { target: { value: "personal" } });
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My draft" } });
+  fireEvent.click(screen.getByText("Create skill"));
+  await screen.findByText("Created skills/my-draft.md.");
+  expect(calls.find((c) => c.method === "personal_skills.save")?.params.path).toBe(
+    "skills/my-draft.md",
+  );
+  expect(calls.some((c) => c.method === "skills.save")).toBe(false);
+  fireEvent.click(screen.getByText("Import / Link folder"));
+  fireEvent.change(screen.getByLabelText("Folder scope"), { target: { value: "personal" } });
+  expect(await screen.findByText("~/.agents/skills")).toBeVisible();
+});
+
+it.each([true, false])(
+  "lists one Skills search result and breadcrumb with company=%s",
+  async (company) => {
+    await workspace("/skills", company);
+    await screen.findByText("Review notes");
+    expect(document.querySelector(".workspace-where")).toHaveTextContent("Skills");
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog", { name: "Search workspace" });
+    const link = within(dialog).getByRole("link", { name: "Skills" });
+    expect(link).toHaveAttribute("href", "/skills");
+  },
+);
+
+it("marks the current Skills item in the mobile menu", async () => {
+  await workspace();
+  await screen.findByText("Review notes");
+  const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+  await userEvent.setup().click(within(nav).getByRole("button", { name: "More" }));
+  const skills = await screen.findByRole("menuitem", { name: "Skills" });
+  expect(skills).toHaveAttribute("aria-current", "page");
+  expect(skills).toHaveAttribute("data-current", "true");
+});
+
+it("hides empty command groups and explains refresh failures", async () => {
+  await workspace("/skills?scope=commands", false, true);
+  await screen.findByText("/check");
+  fireEvent.change(screen.getByLabelText("Filter skills"), { target: { value: "cost" } });
+  expect(screen.queryByText("Tool commands")).toBeNull();
+  expect(screen.getByText("Model & session")).toBeVisible();
+  fireEvent.click(screen.getByText("Refresh"));
+  await screen.findByText("The tool is offline.");
+});

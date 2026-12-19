@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 import { FolderOpen, FolderPlus, Plus, RefreshCw, Search, Sparkles, Trash2 } from "lucide-react";
 import {
@@ -74,28 +74,24 @@ function statsLabel(skill: SkillSummary): string {
 }
 
 export function SkillsPage() {
-  const [params] = useSearchParams();
-  return <SkillsWorkspace key={params.get("scope")} />;
-}
-
-function SkillsWorkspace() {
   const { activeCompanyId: companyId, connection, hosted, isRemote } = useApi();
   const scope = useMemoryScope();
   const dedicated = useLocation().pathname.startsWith("/skills");
   const unified = dedicated && hasPersonalSkills(connection.server);
-  const supported = unified || (!!companyId && hasSkills(connection.server));
   const [params, setParams] = useSearchParams();
   const requested = params.get("scope");
+  const companySupported = !!companyId && hasSkills(connection.server);
+  const supported = unified || (companySupported && !(dedicated && requested === "personal"));
   const filter =
     !requested ||
     (!unified && ["personal", "commands"].includes(requested)) ||
     (!companyId && requested === "company")
       ? "all"
       : requested;
-  const [folderScope, setFolderScope] = useState<"company" | "personal">("company");
+  const chooseScope = unified && !!companyId && (filter === "all" || filter === "linked");
+  const [targetScope, setTargetScope] = useState<"company" | "personal">("company");
   const personal =
-    unified &&
-    (!companyId || filter === "personal" || (filter === "linked" && folderScope === "personal"));
+    unified && (!companyId || filter === "personal" || (chooseScope && targetScope === "personal"));
   const personalSkills = usePersonalSkills(unified);
   const personalSources = usePersonalSkillSources(personal || (unified && filter === "linked"));
   const savePersonal = useSavePersonalSkill();
@@ -148,6 +144,26 @@ function SkillsWorkspace() {
   const [overwrite, setOverwrite] = useState(false);
   const [scannedEntries, setScannedEntries] = useState<SkillScanEntry[] | null>(null);
   const [selectedSlugs, setSelectedSlugs] = useState<Set<string>>(new Set());
+
+  const scanGeneration = useRef(0);
+  useEffect(() => {
+    setPanel("none");
+    setTargetScope("company");
+    setNewTeamId("");
+  }, [filter]);
+
+  useEffect(() => {
+    scanGeneration.current++;
+    setScannedEntries(null);
+    setSelectedSlugs(new Set());
+    setFolderPath("");
+    setSourceName("");
+    setFolderPickerOpen(false);
+    setImportTeamId("");
+    setOverwrite(false);
+    setError(null);
+    setNotice(null);
+  }, [filter, targetScope]);
 
   const teamsById = useMemo(
     () => new Map((teamsQuery.data ?? []).map((t) => [t.id, t.name])),
@@ -220,7 +236,8 @@ function SkillsWorkspace() {
   if (!supported) {
     return (
       <Card className="p-4 text-sm text-[var(--text-secondary)]">
-        Update zerohead on this computer to manage Company Skills.
+        Update zerohead on this computer to manage{" "}
+        {dedicated ? "personal skills" : "Company Skills"}.
       </Card>
     );
   }
@@ -292,6 +309,7 @@ function SkillsWorkspace() {
       return;
     setError(null);
     setNotice(null);
+    const generation = ++scanGeneration.current;
     try {
       const entries = personal
         ? (await scanPersonal.mutateAsync({ source_path: folderPath.trim() })).entries
@@ -300,9 +318,11 @@ function SkillsWorkspace() {
             source_path: folderPath.trim(),
             ...(importTeamId ? { target_team_id: importTeamId } : {}),
           });
+      if (generation !== scanGeneration.current) return;
       setScannedEntries(entries);
       setSelectedSlugs(new Set(entries.map((e) => e.slug)));
     } catch (err) {
+      if (generation !== scanGeneration.current) return;
       setScannedEntries(null);
       setError(formatErrorMessage(err, "Could not scan folder."));
     }
@@ -487,6 +507,20 @@ function SkillsWorkspace() {
     );
   }
 
+  const scopePicker = chooseScope && (
+    <label className="flex items-center gap-2 text-sm">
+      {panel === "import" ? "Folder scope" : "Skill scope"}
+      <select
+        className="rounded-control border border-[var(--field-line)] bg-[var(--raised)] px-2 py-1"
+        value={targetScope}
+        onChange={(e) => setTargetScope(e.target.value === "personal" ? "personal" : "company")}
+      >
+        <option value="company">Company</option>
+        <option value="personal">Personal</option>
+      </select>
+    </label>
+  );
+
   return (
     <div className="skills-workspace space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -558,6 +592,7 @@ function SkillsWorkspace() {
             <h2 className="text-sm font-semibold text-[var(--text)]">
               New {personal ? "personal" : scope.agentId ? "agent" : "company"} skill
             </h2>
+            {scopePicker}
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="space-y-1 text-xs text-[var(--text-secondary)]">
                 <span>Name</span>
@@ -679,23 +714,7 @@ function SkillsWorkspace() {
           <h2 className="text-sm font-semibold text-[var(--text)]">
             Import or link a local skill folder
           </h2>
-          {unified && companyId && filter === "linked" && (
-            <label className="text-sm">
-              Folder scope
-              <select
-                value={folderScope}
-                onChange={(e) => {
-                  setFolderScope(e.target.value === "personal" ? "personal" : "company");
-                  setFolderPath("");
-                  setSourceName("");
-                  setScannedEntries(null);
-                }}
-              >
-                <option value="company">Company</option>
-                <option value="personal">Personal</option>
-              </select>
-            </label>
-          )}
+          {scopePicker}
           <p className="text-xs text-[var(--text-secondary)]">
             Import an editable copy into {personal ? "personal skills" : "company memory"}, or link
             a read-only folder on disk.

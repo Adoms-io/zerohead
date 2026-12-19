@@ -284,7 +284,7 @@ it("opens the thread created by /new without sending a model turn", async () => 
       }),
     },
   });
-  await user.type(await screen.findByRole("textbox", { name: "Message Bo" }), "/new{Enter}");
+  await user.type(await screen.findByRole("combobox", { name: "Message Bo" }), "/new{Enter}");
   await screen.findByText("New conversation");
   expect(router.state.location.pathname).toBe("/assistants/" + BO.id + "/next");
   expect(

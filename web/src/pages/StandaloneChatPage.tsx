@@ -39,7 +39,7 @@ import {
   useUpdateStandaloneChat,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasStandaloneChat } from "../api/serverInfo";
+import { hasSlashDispatch, hasStandaloneChat } from "../api/serverInfo";
 import type {
   AdapterKind,
   CompanyId,
@@ -66,6 +66,16 @@ const CHAT_HARNESSES: AdapterKind[] = [
   "pi",
   "antigravity",
 ];
+
+// These controls can return a notice without starting a model turn.
+function isChatQuery(text: string): boolean {
+  return /^\/(skills|help|mode)(?:\s|$)/.test(text) ||
+    /^\/(company|harness|adapter|model|m|effort|thinking)$/.test(text);
+}
+
+function allowedDuringReply(text: string): boolean {
+  return /^\/(stop|cancel|cost|usage)$/.test(text) || /^\/(skills|help)(?:\s|$)/.test(text);
+}
 
 function isCoarsePointer(): boolean {
   return typeof window !== "undefined" && typeof window.matchMedia === "function"
@@ -184,7 +194,9 @@ export function StandaloneChatPage() {
   const activeChat = chatId ? (activeChatQuery.data?.chat ?? null) : null;
   const messages = chatId ? (activeChatQuery.data?.messages ?? []) : [];
   const hasMore = chatId ? Boolean(activeChatQuery.data?.has_more) : false;
-  const slash = useSlashActions({ surface: "chat", chat_id: chatId });
+  const dispatch = hasSlashDispatch(connection.server);
+  const target = chatId ? { chat_id: chatId } : { company_id: newCompanyId ?? undefined };
+  const slash = useSlashActions({ surface: "chat", ...target });
   const isRunning = activeChat?.is_running ?? false;
 
   const isChatLoading = Boolean(chatId) && activeChatQuery.isLoading && !activeChat;
@@ -323,18 +335,28 @@ export function StandaloneChatPage() {
   async function handleSend(overrideContent?: string, retry = false) {
     const text = (overrideContent ?? draft).trim();
     if (!text || sendingRef.current) return;
-    if ((isRunning && !/^\/(stop|cancel|cost|usage|skills|help)$/.test(text)) || isChatLoading || isChatNotFound) return;
+    if (isChatLoading || isChatNotFound || activeChat?.archived_at != null) return;
+    if (isRunning && !(dispatch && allowedDuringReply(text))) return;
+    const query = dispatch && isChatQuery(text);
+    if (chatHarnessDisconnected && !query) return;
     const gen = chatGenRef.current;
     setActionError(null);
     nearBottomRef.current = true;
     sendingRef.current = true;
     try {
+      if (!activeChat && query && /^\/(skills|help)$/.test(text)) {
+        setDraft("");
+        void navigate("/skills");
+        return;
+      }
+      // Compaction needs the ordered user and assistant pair returned by send.
+      const compact = /^\/(compact|compress)(?:\s|$)/.test(text);
+      if ((activeChat || query) && !compact && await slash.resolve(text)) {
+        if (chatGenRef.current === gen) setDraft("");
+        return;
+      }
+      if (chatGenRef.current !== gen) return;
       if (activeChat) {
-        if (await slash.resolve(text)) {
-          if (chatGenRef.current === gen) setDraft("");
-          return;
-        }
-        if (chatGenRef.current !== gen) return;
         if (!retry) setDraft("");
         await sendMessage.mutateAsync({ chat_id: activeChat.id, content: text });
       } else {
@@ -353,7 +375,7 @@ export function StandaloneChatPage() {
         });
         if (chatGenRef.current === gen) {
           setMobilePane("chat");
-          void navigate(/^\/(skills|help)(?:\s|$)/.test(text) && res.assistant_message?.invocation ? "/skills" : `/chat/${res.chat.id}`);
+          void navigate(`/chat/${res.chat.id}`);
         }
       }
     } catch (err) {
@@ -1077,13 +1099,13 @@ export function StandaloneChatPage() {
             {slash.feedback}
             <div className="mx-auto flex w-full max-w-[var(--column-width)] items-end gap-2">
               <SlashComposer
-                context={{ surface: "chat", chat_id: chatId, adapter: effectiveAdapter ?? undefined, company_id: selectedCompanyId ?? undefined }}
+                context={{ surface: "chat", ...target, adapter: effectiveAdapter ?? undefined }}
                 model={currentModelId}
                 value={draft}
                 onValueChange={setDraft}
                 onRun={text => void handleSend(text)}
                 onKeyDown={handleComposerKeyDown}
-                disabled={chatHarnessDisconnected || activeChat?.archived_at != null}
+                disabled={(chatHarnessDisconnected && !dispatch) || activeChat?.archived_at != null}
                 placeholder={
                   activeChat?.archived_at != null
                     ? "Unarchive this chat to send messages."
@@ -1091,9 +1113,9 @@ export function StandaloneChatPage() {
                 }
                 aria-label="Chat message"
                 rows={2}
-                className="flex-1 resize-none rounded-control border border-[var(--line)] bg-[var(--raised)] p-2 text-base sm:text-sm"
+                className="flex-1 resize-none rounded-input border border-[var(--field-line)] bg-[var(--raised)] p-2 text-base placeholder:text-[var(--text-muted)] disabled:opacity-60 sm:text-sm"
               />
-              {isRunning ? (
+              {isRunning && !(dispatch && allowedDuringReply(draft.trim())) ? (
                 <Button
                   variant="secondary"
                   className="min-h-11 md:min-h-9"
@@ -1110,7 +1132,7 @@ export function StandaloneChatPage() {
                   onClick={() => void handleSend()}
                   disabled={
                     !draft.trim() ||
-                    chatHarnessDisconnected ||
+                    (chatHarnessDisconnected && !(dispatch && isChatQuery(draft.trim()))) ||
                     activeChat?.archived_at != null ||
                     createChat.isPending ||
                     sendMessage.isPending

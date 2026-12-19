@@ -73,6 +73,7 @@ export function SlashFields({
               value={value.slash ?? ""}
               placeholder={slug}
               maxLength={48}
+              title="Start with a lowercase letter or digit. Use only lowercase letters, digits, underscores and hyphens."
               pattern="[a-z0-9][a-z0-9_\-]*"
               onChange={(e) => update({ slash: e.target.value.replace(/^\//, "") || undefined })}
             />

@@ -90,6 +90,8 @@ export function TaskDockComposer({
   const contextGenRef = useRef(0);
   const submittingRef = useRef(false);
   const lastExternalIdRef = useRef<string | null>(createdTask?.id ?? null);
+  const [skillBlocked, setSkillBlocked] = useState(false);
+  const sendBlocked = isPending || (slashEnabled && skillBlocked);
   const [manualTarget, setManualTarget] = useState<string | null>(null);
   const [notice, setNotice] = useState<DockNotice | null>(null);
   const fixedAgentId = fixedAssignee?.agentId ?? null;
@@ -182,7 +184,7 @@ export function TaskDockComposer({
   async function handleSubmit(input = draft) {
     const trimmed = input.trim();
     if (!trimmed) return;
-    if (submittingRef.current || isPending) return;
+    if (submittingRef.current || sendBlocked) return;
 
     const gen = contextGenRef.current;
     submittingRef.current = true;
@@ -291,9 +293,10 @@ export function TaskDockComposer({
               agent_id: selectedTarget && !selectedTarget.startsWith(TEAM_ASSIGNEE) ? selectedTarget : undefined }}
             id={inputId} rows={1} placeholder={placeholder} autoComplete="off"
             value={draft} readOnly={isPending} aria-busy={isPending || undefined}
+            onSubmissionBlocked={setSkillBlocked}
             onValueChange={text => { setNotice(null); onDraftChange(text); }}
             onKeyDown={e => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 void handleSubmit();
               }
@@ -317,7 +320,7 @@ export function TaskDockComposer({
             className="dock-details"
             aria-label="Add details"
             title="Add details"
-            disabled={isPending}
+            disabled={sendBlocked}
             onClick={() => {
               if (submittingRef.current) return;
               onOpenDetails({ title: draft.trim(), assigneeId: selectedTarget, projectId: projectChoice });
@@ -331,8 +334,8 @@ export function TaskDockComposer({
             className="icon-btn dock-send"
             aria-label={fixedAssignee ? `Send task to ${fixedAssignee.name}` : "Send task"}
             title="Send task"
-            disabled={isPending}
-            data-ready={draft.trim().length > 0 && !isPending ? "true" : undefined}
+            disabled={sendBlocked}
+            data-ready={draft.trim().length > 0 && !sendBlocked ? "true" : undefined}
           >
             {isPending ? (
               <Loader2 className="icon animate-spin" aria-hidden="true" />

@@ -376,6 +376,7 @@ export function applyEventToQueryCache(
     }
 
     case "agent.deleted": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       const agentId: AgentId = frame.data.agent_id;
       queryClient.setQueryData<Agent[]>(queryKeys.agents(companyId), (prev) =>
         removeIfLoaded(prev, agentId),
@@ -623,6 +624,7 @@ export function applyEventToQueryCache(
     }
 
     case "connector.deleted": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       const id = frame.data.connector_id;
       queryClient.setQueryData<Connector[]>(queryKeys.connectors(companyId), (prev) =>
         prev ? prev.filter((connector) => connector.id !== id) : prev,
@@ -691,6 +693,7 @@ export function applyEventToQueryCache(
     }
 
     case "team.deleted": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.slashCatalog });
       queryClient.setQueryData<Team[]>(queryKeys.teams(companyId), (prev) =>
         removeIfLoaded(prev, frame.data.team_id),
       );
@@ -899,7 +902,16 @@ export function mergeStandaloneChatMessage(
 ): StandaloneChatMessage[] {
   const idx = messages.findIndex((m) => m.id === incoming.id);
   if (idx < 0) {
-    return [...messages, incoming];
+    // Live events and RPC replies can arrive in either order, even within a turn.
+    const before = messages.findIndex(
+      (message) =>
+        message.created_at > incoming.created_at ||
+        (message.created_at === incoming.created_at &&
+          message.role === "assistant" &&
+          incoming.role === "user"),
+    );
+    if (before < 0) return [...messages, incoming];
+    return [...messages.slice(0, before), incoming, ...messages.slice(before)];
   }
   const existing = messages[idx];
   if (existing && incoming.status === "running") {
